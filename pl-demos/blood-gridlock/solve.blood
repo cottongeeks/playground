@@ -1,0 +1,50 @@
+namespace gridlock
+
+/// The puzzle stated as a system to verify, with one safety rule that is a lie:
+/// "the red car never escapes". The model checker walks every reachable position breadth-first,
+/// so when it breaks the rule, its counterexample is the shortest way out. When it cannot break
+/// it, the verdict is a proof that no way out exists.
+pub struct Escape { pub board: Board }
+
+impl verify.Named<Move> for Escape {
+    fn action_name(m: Self, a: Move) -> str { m.board.move_name(a) }
+}
+
+impl verify.Model<State, Move> for Escape {
+    fn init(m: Self, mut out: Vec<State>) { out.push(m.board.start) }
+    fn actions(m: Self, s: State, mut out: Vec<Move>) { m.board.moves(s, mut out) }
+    fn step(m: Self, s: State, a: Move) -> Option<State> { m.board.apply(s, a) }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if m.board.escaped(s) {
+            broken.push(verify.FailureId.invariant("red car", verify.FailureKind.Custom("escaped")))
+        }
+    }
+}
+
+/// What the checker decided.
+pub enum Verdict {
+    /// The rule broke: these slides, in order, are the shortest way to free the red car.
+    Solved { moves: Vec<Move> },
+    /// The rule held in every reachable position: the puzzle has no solution.
+    Impossible,
+    /// The checker stopped before it decided.
+    Undecided { why: str },
+}
+
+pub struct Solution {
+    pub verdict: Verdict
+    /// Distinct positions the checker visited before it decided.
+    pub states: u64
+}
+
+/// Asks the model checker to prove the red car is stuck forever.
+pub fn solve(board: Board) -> Solution {
+    let report = verify.spec<Escape, State, Move>(Escape { board: board.clone() }).try_explore(.{ name: "gridlock" })
+    let states = report.space.states_len()
+    match move report.verdict {
+        verify.Proof.Violated { witness: verify.Witness.Trace { steps, .. }, .. } => Solution { verdict: .Solved { moves: steps }, states },
+        verify.Proof.Proved { .. } => Solution { verdict: .Impossible, states },
+        verify.Proof.Bounded { .. } => Solution { verdict: .Undecided { why: "hit a search bound" }, states },
+        _ => Solution { verdict: .Undecided { why: "the checker gave up" }, states },
+    }
+}

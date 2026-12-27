@@ -1,0 +1,62 @@
+namespace gridlock
+
+/// A random board drawn from `t`: the red car somewhere on the exit row, then up to `tries`
+/// vehicles dropped at random, each kept only when it lands on empty cells. The same draws give
+/// the same board, so a property test can shrink a failure to its smallest board and `--forge`
+/// can name a puzzle by its seed.
+pub fn random_board(mut t: std.Tape, tries: u64) -> Board {
+    let grid: [u8; 36] = b"oooooooooooooooooooooooooooooooooooo"
+    let red = t.pick(5)
+    grid[12 + red] = 'A'
+    grid[13 + red] = 'A'
+    let label: u8 = 'B'
+    for _ in 0..t.pick(tries + 1) {
+        let across = t.bool()
+        let span = 2 + t.pick(2)
+        let lane = t.pick(6)
+        let at = t.pick(7 - span)
+        let stride: u64 = if across { 1 } else { 6 }
+        let first = if across { lane * 6 + at } else { at * 6 + lane }
+        // A second car across the exit row makes the puzzle hopeless; keep the row for the red car.
+        if across && lane == 2 { continue }
+        let free = true
+        for k in 0..span {
+            if grid[first + k * stride] != 'o' { free = false }
+        }
+        if !free || label > 'P' { continue }
+        for k in 0..span { grid[first + k * stride] = label }
+        label += 1
+    }
+    let text = std.text.from_utf8_slice(grid[..]) ?? ""
+    Board.parse(text) ?? Board.parse("ooooooooooooAAoooooooooooooooooooooo") ?? Board { vehicles: [], walls: 0, start: State { packed: 0 }, red: 0 }
+}
+
+/// One forged puzzle and how hard the checker found it.
+pub struct Forged {
+    pub seed: u64
+    pub board: Board
+    pub moves: u64
+    pub states: u64
+}
+
+/// Forges the board for one seed and asks the checker how hard it is (0 moves: no solution).
+pub fn forge_one(seed: u64) -> Forged {
+    let t = std.tape.fresh(seed)
+    let board = random_board(mut t, 40)
+    let s = solve(board)
+    let moves: u64 = if s.verdict is .Solved { moves } { moves.len() } else { 0 }
+    Forged { seed, board, moves, states: s.states }
+}
+
+/// Forges `count` random boards from consecutive seeds, solves them all on the caller's task
+/// pool, and keeps the solvable ones, hardest first.
+pub fn forge(first_seed: u64, count: u64) -> Vec<Forged> needs { std.tasks.Tasks } {
+    let seeds: Vec<u64> = [first_seed + i for i in 0..count]
+    let found = std.tasks.par_map(seeds) { seed => forge_one(seed) }
+    let solvable: Vec<Forged> = []
+    for f in move found {
+        if f.moves > 0 { solvable.push(move f) }
+    }
+    solvable.sort_by { a, b => b.moves.cmp(a.moves) }
+    solvable
+}

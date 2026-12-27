@@ -1,0 +1,37 @@
+namespace gridlock
+
+/// Fogleman's hardest 6x6 puzzle: the most moves of any of the 2.5 million he enumerated.
+/// Plays `moves` from the start; the final position, or `.None` if a move is illegal.
+priv fn replay(b: Board, moves: Vec<Move>) -> Option<State> {
+    let s = b.start
+    for m in moves {
+        let .Some(next) = b.apply(s, m) else { return .None }
+        s = next
+    }
+    .Some(s)
+}
+
+const HARDEST: str = "GBBoLoGHIoLMGHIAAMCCCKoMooJKDDEEJFFo"
+
+test "parses the notation" {
+    let b = Board.parse(HARDEST)?
+    assert b.vehicles.len() == 13
+    assert b.notation(b.start) == HARDEST
+}
+
+test "an open road takes one move" {
+    let b = Board.parse("............AA......................")?
+    let s = solve(b)
+    assert s.verdict is .Solved { moves } && moves.len() == 1
+}
+
+test "the hardest puzzle needs 51 moves" {
+    let b = Board.parse(HARDEST)?
+    let s = solve(b)
+    let .Solved { moves } = s.verdict else {
+        assert false
+        return
+    }
+    assert moves.len() == 51
+    assert b.escaped(replay(b, moves) ?? b.start)
+}

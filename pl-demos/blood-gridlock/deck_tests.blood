@@ -1,0 +1,37 @@
+namespace gridlock
+
+const DECK: str = """
+    # three cards: an easy one, a classic and one with no way out
+    ....B.....B.AA..B.....C.....C.....C. sealed
+    ooooooooooooAAoooooooooooooooooooooo open road
+    51 GBBoLoGHIoLMGHIAAMCCCKoMooJKDDEEJFFo 4780
+    """
+
+test "a deck loads from an in-memory file system" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/cards.txt", DECK)?
+        let deck = load_deck("/cards.txt")?
+        assert deck.len() == 3
+        assert deck[0].name == "sealed"
+        assert deck[2].name == "51 4780"
+    }
+}
+
+test "a bad line names its line number" {
+    let bad = try parse_deck("ooooooooooooAAoooooooooooooooooooooo\nAAA\n")
+    assert bad is .Err(DeckError { line: 2, why: .Length })
+}
+
+test "a deck solves in parallel with a fake clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("/cards.txt", DECK)?
+        let reports = solve_deck(load_deck("/cards.txt")?)
+        assert reports.len() == 3
+        assert reports[0].verdict == "impossible"
+        assert reports[1].moves.len() == 1
+        assert reports[2].moves.len() == 51
+        // The fixed clock never moves, so every timing is zero and the JSON is reproducible.
+        assert reports[1].micros == 0
+        assert std.json.encode(reports[1]) == r#"{"name":"open road","board":"ooooooooooooAAoooooooooooooooooooooo","verdict":"solved","moves":["A>4"],"states":5,"micros":0}"#
+    }
+}

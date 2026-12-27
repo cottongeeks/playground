@@ -1,0 +1,222 @@
+namespace gridlock
+
+/// The board is 6 by 6, read row by row: cell `row * 6 + col`.
+pub const SIDE: u8 = 6
+/// Every vehicle's offset fits in 4 bits, so 16 vehicles fit in one `u64` state.
+pub const MAX_VEHICLES: u64 = 16
+/// The exit is on the right edge of row 2, the row the red car drives in.
+pub const EXIT_ROW: u8 = 2
+
+/// A row or column of the board. The compiler rejects a literal outside 0..=5.
+pub type Lane = u8 where self < 6
+/// How many cells a vehicle covers: 2 for a car, 3 for a truck.
+pub type Span = u8 where self >= 2 && self <= 3
+
+@derive(Copy, Eq)
+pub enum Axis { Across, Down }
+
+/// One vehicle: it can only slide along its lane.
+@derive(Copy)
+pub struct Vehicle {
+    pub label: u8
+    pub axis: Axis
+    /// The row of an `Across` vehicle, the column of a `Down` one.
+    pub lane: Lane
+    pub span: Span
+}
+
+/// Where every vehicle sits along its lane, 4 bits per vehicle.
+@derive(Copy, Eq, Hash)
+pub struct State { pub packed: u64 }
+
+/// One slide of one vehicle: `by` cells right or down when positive, left or up when negative.
+@derive(Copy, Eq, Hash)
+pub struct Move { pub car: u8, pub by: i8 }
+
+/// A puzzle: the vehicles, the fixed wall cells, and where everything starts.
+pub struct Board {
+    pub vehicles: Vec<Vehicle>
+    pub walls: u64
+    pub start: State
+    /// Index of the red car `A` in `vehicles`.
+    pub red: u64
+}
+
+/// Why a puzzle string was refused.
+@derive(Copy, Eq)
+pub enum BadBoard {
+    Length,
+    Symbol,
+    Shape,
+    TooMany,
+    NoRedCar,
+    RedCarOffExitRow,
+}
+
+pub fn BadBoard.text(b: BadBoard) -> str {
+    match b {
+        .Length => "a board is 36 cells, row by row",
+        .Symbol => "cells are '.' or 'o' (empty), 'x' (wall) or a letter",
+        .Shape => "every letter must be one straight car (2 cells) or truck (3 cells)",
+        .TooMany => "at most 16 vehicles",
+        .NoRedCar => "the red car 'A' is missing",
+        .RedCarOffExitRow => "the red car 'A' must lie across row 3, the exit row",
+    }
+}
+
+pub fn State.offset(s: State, i: u64) -> u8 {
+    ((s.packed >> (i * 4)) & 15).to_u8()
+}
+
+pub fn State.with_offset(s: State, i: u64, at: u8) -> State {
+    let shift = i * 4
+    let cleared = s.packed & ~(15u64 << shift)
+    State { packed: cleared | (at.to_u64() << shift) }
+}
+
+/// The cells a vehicle covers at offset `at`, as a 36-bit mask.
+pub fn Vehicle.cells(v: Vehicle, at: u8) -> u64 {
+    match v.axis {
+        .Across => {
+            let run: u64 = (1u64 << v.span.to_u64()) - 1
+            run << (v.lane.to_u64() * 6 + at.to_u64())
+        },
+        .Down => {
+            let run: u64 = if v.span == 2 { 1 | (1u64 << 6) } else { 1 | (1u64 << 6) | (1u64 << 12) }
+            run << (at.to_u64() * 6 + v.lane.to_u64())
+        },
+    }
+}
+
+/// The furthest offset a vehicle can reach along its lane.
+pub fn Vehicle.last(v: Vehicle) -> u8 { SIDE - v.span }
+
+/// Every cell covered by a vehicle or a wall in `s`, except vehicle `skip`.
+pub fn Board.occupied(b: Board, s: State, skip: u64) -> u64 {
+    let occ = b.walls
+    for i in 0..b.vehicles.len() {
+        if i != skip { occ |= b.vehicles[i].cells(s.offset(i)) }
+    }
+    occ
+}
+
+/// The red car has reached the right edge, so it can drive out.
+pub fn Board.escaped(b: Board, s: State) -> bool {
+    s.offset(b.red) == b.vehicles[b.red].last()
+}
+
+/// Every legal slide from `s`: each vehicle, each direction, each distance until it bumps.
+pub fn Board.moves(b: Board, s: State, mut out: Vec<Move>) {
+    for i in 0..b.vehicles.len() {
+        let v = b.vehicles[i]
+        let occ = b.occupied(s, i)
+        let at = s.offset(i)
+        let car = i.to_u8()
+        let p = at
+        while p > 0 && (v.cells(p - 1) & occ) == 0 {
+            p -= 1
+            out.push(Move { car, by: p.to_i8() - at.to_i8() })
+        }
+        p = at
+        while p < v.last() && (v.cells(p + 1) & occ) == 0 {
+            p += 1
+            out.push(Move { car, by: p.to_i8() - at.to_i8() })
+        }
+    }
+}
+
+/// `s` after move `m`, or `.None` when the slide leaves the lane or drives through anything.
+pub fn Board.apply(b: Board, s: State, m: Move) -> Option<State> {
+    let i = m.car.to_u64()
+    if i >= b.vehicles.len() || m.by == 0 { return .None }
+    let v = b.vehicles[i]
+    let from = s.offset(i).to_i8()
+    let to = from + m.by
+    if to < 0 || to > v.last().to_i8() { return .None }
+    let occ = b.occupied(s, i)
+    let step: i8 = if m.by > 0 { 1 } else { -1 }
+    let p = from
+    while p != to {
+        p += step
+        if (v.cells(p.to_u8()) & occ) != 0 { return .None }
+    }
+    .Some(s.with_offset(i, to.to_u8()))
+}
+
+/// Reads a puzzle in Michael Fogleman's notation: 36 cells row by row, `o` or `.` for empty,
+/// `x` for a wall, and one letter per vehicle, with `A` the red car.
+pub fn Board.parse(text: str) -> Board fails { BadBoard } {
+    let cells = text.trim()
+    if cells.len() != 36 { fail .Length }
+    let vehicles: Vec<Vehicle> = []
+    let walls: u64 = 0
+    let start = State { packed: 0 }
+    let seen: u64 = 0
+    let red: Option<u64> = .None
+    for cell in 0..36u64 {
+        let c = cells.byte(cell)
+        if c == 'o' || c == '.' { continue }
+        if c == 'x' {
+            walls |= 1u64 << cell
+            continue
+        }
+        let letter = c >= 'A' && c <= 'Z'
+        if !letter { fail .Symbol }
+        let bit = 1u64 << (c - 'A').to_u64()
+        if (seen & bit) != 0 { continue }
+        seen |= bit
+        let row = cell / 6
+        let col = cell % 6
+        let across = col < 5 && cells.byte(cell + 1) == c
+        let down = row < 5 && cells.byte(cell + 6) == c
+        if across == down { fail .Shape }
+        let stride: u64 = if across { 1 } else { 6 }
+        let span: u8 = 1
+        while span < 4 && cell + span.to_u64() * stride < 36 && cells.byte(cell + span.to_u64() * stride) == c {
+            if across && (cell + span.to_u64()) / 6 != row { break }
+            span += 1
+        }
+        let .Some(sp) = Span.check(span) else { fail .Shape }
+        let lane_raw: u8 = if across { row.to_u8() } else { col.to_u8() }
+        let .Some(lane) = Lane.check(lane_raw) else { fail .Shape }
+        if vehicles.len() == MAX_VEHICLES { fail .TooMany }
+        let at: u8 = if across { col.to_u8() } else { row.to_u8() }
+        let axis: Axis = if across { .Across } else { .Down }
+        let v = Vehicle { label: c, axis, lane, span: sp }
+        start = start.with_offset(vehicles.len(), at)
+        if c == 'A' { red = .Some(vehicles.len()) }
+        vehicles.push(v)
+    }
+    let .Some(r) = red else { fail .NoRedCar }
+    let rv = vehicles[r]
+    if rv.axis != Axis.Across || rv.lane != EXIT_ROW { fail .RedCarOffExitRow }
+    Board { vehicles, walls, start, red: r }
+}
+
+/// The board in Fogleman's notation, with `o` for empty cells.
+pub fn Board.notation(b: Board, s: State) -> str {
+    let grid: [u8; 36] = b"oooooooooooooooooooooooooooooooooooo"
+    for cell in 0..36u64 {
+        if (b.walls >> cell) & 1 == 1 { grid[cell] = 'x' }
+    }
+    for i in 0..b.vehicles.len() {
+        let v = b.vehicles[i]
+        let mask = v.cells(s.offset(i))
+        for cell in 0..36u64 {
+            if (mask >> cell) & 1 == 1 { grid[cell] = v.label }
+        }
+    }
+    std.text.from_utf8_slice(grid[..]) ?? ""
+}
+
+/// A move as people write it: the letter, an arrow and the distance, like `A>2` or `Bv1`.
+pub fn Board.move_name(b: Board, m: Move) -> str {
+    let v = b.vehicles[m.car.to_u64()]
+    let label = std.text.from_utf8_slice([v.label][..]) ?? "?"
+    let dist = if m.by < 0 { (0 - m.by).to_u64() } else { m.by.to_u64() }
+    let dir = match v.axis {
+        .Across => if m.by > 0 { ">" } else { "<" },
+        .Down => if m.by > 0 { "v" } else { "^" },
+    }
+    "$label$dir$dist"
+}

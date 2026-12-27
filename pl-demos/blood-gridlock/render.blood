@@ -1,0 +1,125 @@
+namespace gridlock
+
+/// One color per letter, `A` (the red car) first, as `0xRRGGBB`.
+const PALETTE: [u32; 16] = [
+    0xe63946, 0xf4a261, 0x2a9d8f, 0xe9c46a, 0x8ecae6, 0xb5838d, 0x9d4edd, 0x90be6d,
+    0xf28482, 0x84a59d, 0xffb703, 0x219ebc, 0xc77dff, 0xa7c957, 0xff8fab, 0x4cc9f0,
+]
+
+priv fn color_of(label: u8) -> u32 { PALETTE[((label - 'A') & 15).to_u64()] }
+
+priv fn rgb(c: u32) -> str { "${(c >> 16) & 255};${(c >> 8) & 255};${c & 255}" }
+
+priv fn hex_color(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for k in 0..6u32 {
+        let nib = ((c >> ((5 - k) * 4)) & 15).to_u64()
+        out.push(digits[nib..nib + 1])
+    }
+    out
+}
+
+/// Which label sits on each cell: a vehicle letter, `x` for a wall, `o` for empty.
+priv fn Board.owners(b: Board, s: State) -> [u8; 36] {
+    let owner: [u8; 36] = b"oooooooooooooooooooooooooooooooooooo"
+    for cell in 0..36u64 {
+        if (b.walls >> cell) & 1 == 1 { owner[cell] = 'x' }
+    }
+    for i in 0..b.vehicles.len() {
+        let v = b.vehicles[i]
+        let mask = v.cells(s.offset(i))
+        for cell in 0..36u64 {
+            if (mask >> cell) & 1 == 1 { owner[cell] = v.label }
+        }
+    }
+    owner
+}
+
+/// The board as colored terminal text: two columns per cell, the exit as an arrow on row 3.
+/// The vehicle that just moved, if any, is underlined. Always 8 lines.
+pub fn Board.ansi(b: Board, s: State, moved: Option<u8>) -> str {
+    let owner = b.owners(s)
+    let frame = "\x1b[38;2;90;90;110m"
+    let reset = "\x1b[0m"
+    let out = "  $frame+------------+$reset\n"
+    for row in 0..6u64 {
+        out.push("  $frame|$reset")
+        for col in 0..6u64 {
+            let c = owner[row * 6 + col]
+            if c == 'o' {
+                out.push("\x1b[38;2;70;70;85m. $reset")
+            } else if c == 'x' {
+                out.push("\x1b[48;2;60;60;70m##$reset")
+            } else {
+                let mark = if moved is .Some(m) && m == c { "\x1b[1;4m" } else { "\x1b[1m" }
+                let letter = std.text.from_utf8_slice([c][..]) ?? "?"
+                out.push("\x1b[48;2;${rgb(color_of(c))}m\x1b[38;2;20;20;30m$mark$letter $reset")
+            }
+        }
+        if row == EXIT_ROW.to_u64() {
+            out.push("\x1b[38;2;230;57;70m=> exit$reset\n")
+        } else {
+            out.push("$frame|$reset\n")
+        }
+    }
+    out.push("  $frame+------------+$reset\n")
+    out
+}
+
+/// One frame of the film strip: the board at `s` with its top-left corner at (`x`, `y`).
+priv fn svg_frame(mut out: str, b: Board, s: State, x: u64, y: u64, moved: Option<u8>, caption: str) {
+    let cell: u64 = 14
+    out.push("<g transform='translate($x $y)'>")
+    out.push("<rect width='92' height='92' rx='7' fill='#1d1b26'/>")
+    // The exit: a notch on the right edge of row 3.
+    out.push("<rect x='89' y='${4 + 2 * cell + 2}' width='5' height='${cell - 4}' rx='2' fill='#e63946' opacity='0.6'/>")
+    for ix in 0..36u64 {
+        if (b.walls >> ix) & 1 == 1 {
+            out.push("<rect x='${4 + (ix % 6) * cell}' y='${4 + (ix / 6) * cell}' width='$cell' height='$cell' fill='#3a3848'/>")
+        }
+    }
+    for i in 0..b.vehicles.len() {
+        let v = b.vehicles[i]
+        let at = s.offset(i).to_u64()
+        let span = v.span.to_u64()
+        let lane = v.lane.to_u64()
+        let across = v.axis == Axis.Across
+        let vx = if across { at } else { lane }
+        let vy = if across { lane } else { at }
+        let w = if across { span } else { 1 }
+        let h = if across { 1 } else { span }
+        let stroke = if moved is .Some(m) && m == v.label { " stroke='#ffffff' stroke-width='1.6'" } else { "" }
+        out.push("<rect x='${5 + vx * cell}' y='${5 + vy * cell}' width='${w * cell - 2}' height='${h * cell - 2}' rx='3' fill='${hex_color(color_of(v.label))}'$stroke/>")
+    }
+    out.push("<text x='46' y='107' text-anchor='middle' font-family='ui-monospace,Menlo,monospace' font-size='11' fill='#b8b5c8'>$caption</text>")
+    out.push("</g>")
+}
+
+/// Every position of a solution as one SVG film strip, `per_row` frames across.
+pub fn Board.film_strip(b: Board, moves: Vec<Move>, states: u64, per_row: u64) -> str {
+    let frames = moves.len() + 1
+    let rows = (frames + per_row - 1) / per_row
+    let width = 16 + per_row * 100
+    let height = 56 + rows * 120
+    let out = "<svg xmlns='http://www.w3.org/2000/svg' width='$width' height='$height' viewBox='0 0 $width $height'>"
+    out.push("<rect width='$width' height='$height' fill='#12111a'/>")
+    out.push("<text x='16' y='32' font-family='ui-monospace,Menlo,monospace' font-size='15' fill='#eeeaf8'>")
+    out.push("${b.notation(b.start)}  ·  ${moves.len()} moves  ·  $states positions checked  ·  counterexample to “the red car never escapes”</text>")
+    let s = b.start
+    for k in 0..frames {
+        let x = 16 + (k % per_row) * 100
+        let y = 48 + (k / per_row) * 120
+        if k == 0 {
+            svg_frame(mut out, b, s, x, y, .None, "start")
+        } else {
+            let m = moves[k - 1]
+            s = b.apply(s, m) ?? s
+            let label = b.vehicles[m.car.to_u64()].label
+            let name = b.move_name(m).replace("<", "&lt;").replace(">", "&gt;")
+            svg_frame(mut out, b, s, x, y, .Some(label), "$k $name")
+        }
+    }
+    out.push("</svg>\n")
+    out
+}

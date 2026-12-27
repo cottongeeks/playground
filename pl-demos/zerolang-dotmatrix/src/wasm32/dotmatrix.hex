@@ -1,0 +1,458 @@
+; dotmatrix — hand-authored wasm32-browser Game Boy Camera-style photo dithering engine
+; Exports memory (80 pages = 5 MiB, min = max, zero imports) and three functions:
+; luma(r, g, b) -> (77 r + 150 g + 29 b) >> 8
+; quant(v, n)   -> palette index (clamp(v, 0, 255) * (clamp(n, 2, 16) - 1) + 127) / 255
+; dither(w, h, mode, levels) -> w * h after clamping; writes OUT = PAL[idx] per pixel
+; Memory map: PAL 0x000100 (16 x u32 RGBA), BAYER 0x000200 (64 B), KERNELS 0x000300 (4 x 32 B),
+; IN 0x010000 (RGBA8, <= 512x512), OUT 0x110000 (RGBA8), WORK 0x210000 (2 MiB of i32 cells)
+; Every dynamic address is (index & MASK) << k plus a constant memarg offset. For in-range
+; inputs the masks never change the value; they exist so the verifier can bound every access.
+
+0000: 00 61 73 6d 01 00 00 00                         ; \0asm, version 1
+0008: 01 96 80 80 80 00                               ; type section, padded size
+000e: 03                                              ; 3 function types
+000f: 60 03 7f 7f 7f 01 7f                            ; T0: (i32, i32, i32) -> (i32)       luma
+0016: 60 02 7f 7f 01 7f                               ; T1: (i32, i32) -> (i32)            quant
+001c: 60 04 7f 7f 7f 7f 01 7f                         ; T2: (i32, i32, i32, i32) -> (i32)  dither
+0024: 03 84 80 80 80 00                               ; function section, padded size
+002a: 03 00 01 02                                     ; 3 functions: F0 -> T0, F1 -> T1, F2 -> T2
+002e: 05 84 80 80 80 00                               ; memory section, padded size
+0034: 01 01 50 50                                     ; 1 memory: flags 0x01 (explicit max), min 80, max 80 pages (5 MiB)
+0038: 07 a2 80 80 80 00                               ; export section, padded size
+003e: 04                                              ; 4 exports
+003f: 06 6d 65 6d 6f 72 79 02 00                      ; "memory" -> memory 0
+0048: 04 6c 75 6d 61 00 00                            ; "luma" -> func 0
+004f: 05 71 75 61 6e 74 00 01                         ; "quant" -> func 1
+0057: 06 64 69 74 68 65 72 00 02                      ; "dither" -> func 2
+0060: 0a 80 86 80 80 00 03                            ; code section, padded size, 3 bodies
+
+; === Func 0: luma(r, g, b: i32) -> i32 = (77 r + 150 g + 29 b) >>u 8, slot 32 B ===
+0067: a0 80 80 80 00                                  ; body_size (padded)
+006c: 00                                              ; 0 local declarations
+006d: 20 00                                           ; local.get 0 (r)
+006f: 41 cd 00                                        ; i32.const 77 (red weight)
+0072: 6c                                              ; i32.mul
+0073: 20 01                                           ; local.get 1 (g)
+0075: 41 96 01                                        ; i32.const 150 (green weight)
+0078: 6c                                              ; i32.mul
+0079: 6a                                              ; i32.add
+007a: 20 02                                           ; local.get 2 (b)
+007c: 41 1d                                           ; i32.const 29 (blue weight; 77 + 150 + 29 = 256)
+007e: 6c                                              ; i32.mul
+007f: 6a                                              ; i32.add
+0080: 41 08                                           ; i32.const 8
+0082: 76                                              ; i32.shr_u
+0083: 0f                                              ; return
+0084: 00 00 00 00 00 00 00                            ; slack (7 B unreachable)
+008b: 0b                                              ; end
+
+; === Func 1: quant(v, n: i32) -> i32, slot 80 B ===
+; v clamped signed to [0, 255], n clamped unsigned to [2, 16], result (v (n - 1) + 127) /u 255 <= n - 1 <= 15
+008c: d0 80 80 80 00                                  ; body_size (padded)
+0091: 00                                              ; 0 local declarations
+0092: 20 00                                           ; local.get 0 (v)
+0094: 41 00                                           ; i32.const 0
+0096: 48                                              ; i32.lt_s
+0097: 04 40                                           ; if
+0099: 41 00                                           ; i32.const 0
+009b: 21 00                                           ; local.set 0 (v = 0)
+009d: 0b                                              ; end
+009e: 20 00                                           ; local.get 0 (v)
+00a0: 41 ff 01                                        ; i32.const 255
+00a3: 4a                                              ; i32.gt_s
+00a4: 04 40                                           ; if
+00a6: 41 ff 01                                        ; i32.const 255
+00a9: 21 00                                           ; local.set 0 (v = 255)
+00ab: 0b                                              ; end
+00ac: 20 01                                           ; local.get 1 (n)
+00ae: 41 02                                           ; i32.const 2
+00b0: 49                                              ; i32.lt_u
+00b1: 04 40                                           ; if
+00b3: 41 02                                           ; i32.const 2
+00b5: 21 01                                           ; local.set 1 (n = 2)
+00b7: 0b                                              ; end
+00b8: 20 01                                           ; local.get 1 (n)
+00ba: 41 10                                           ; i32.const 16
+00bc: 4b                                              ; i32.gt_u
+00bd: 04 40                                           ; if
+00bf: 41 10                                           ; i32.const 16
+00c1: 21 01                                           ; local.set 1 (n = 16)
+00c3: 0b                                              ; end
+00c4: 20 00                                           ; local.get 0 (v)
+00c6: 20 01                                           ; local.get 1 (n)
+00c8: 41 01                                           ; i32.const 1
+00ca: 6b                                              ; i32.sub
+00cb: 6c                                              ; i32.mul
+00cc: 41 ff 00                                        ; i32.const 127
+00cf: 6a                                              ; i32.add
+00d0: 41 ff 01                                        ; i32.const 255
+00d3: 6e                                              ; i32.div_u
+00d4: 0f                                              ; return
+00d5: 00 00 00 00 00 00 00 00 00 00 00                ; slack (11 B unreachable)
+00e0: 0b                                              ; end
+
+; === Func 2: dither(w, h, mode, levels: i32) -> i32, slot 640 B ===
+; locals: 0 w, 1 h, 2 mode, 3 levels, 4 n1, 5 stride, 6 x, 7 y, 8 i (pixel), 9 c (WORK cell),
+; 10 p (RGBA), 11 v, 12 idx, 13 err, 14 kb (kernel record), 15 kc (count), 16 ksh (shift),
+; 17 k (entry), 18 t (target cell byte address), 19 ke (entry byte address)
+00e1: 80 85 80 80 00                                  ; body_size (padded)
+00e6: 01 10 7f                                        ; 1 local group: 16 x i32 (locals 4..19)
+; -- clamp w and h (unsigned) to <= 512 --
+00e9: 20 00                                           ; local.get 0 (w)
+00eb: 41 80 04                                        ; i32.const 512
+00ee: 4b                                              ; i32.gt_u
+00ef: 04 40                                           ; if
+00f1: 41 80 04                                        ; i32.const 512
+00f4: 21 00                                           ; local.set 0 (w = 512)
+00f6: 0b                                              ; end
+00f7: 20 01                                           ; local.get 1 (h)
+00f9: 41 80 04                                        ; i32.const 512
+00fc: 4b                                              ; i32.gt_u
+00fd: 04 40                                           ; if
+00ff: 41 80 04                                        ; i32.const 512
+0102: 21 01                                           ; local.set 1 (h = 512)
+0104: 0b                                              ; end
+; -- empty image: return 0 before touching memory --
+0105: 20 00                                           ; local.get 0 (w)
+0107: 45                                              ; i32.eqz
+0108: 20 01                                           ; local.get 1 (h)
+010a: 45                                              ; i32.eqz
+010b: 72                                              ; i32.or
+010c: 04 40                                           ; if
+010e: 41 00                                           ; i32.const 0
+0110: 0f                                              ; return
+0111: 0b                                              ; end
+; -- clamp levels (unsigned) to [2, 16] --
+0112: 20 03                                           ; local.get 3 (levels)
+0114: 41 02                                           ; i32.const 2
+0116: 49                                              ; i32.lt_u
+0117: 04 40                                           ; if
+0119: 41 02                                           ; i32.const 2
+011b: 21 03                                           ; local.set 3 (levels = 2)
+011d: 0b                                              ; end
+011e: 20 03                                           ; local.get 3 (levels)
+0120: 41 10                                           ; i32.const 16
+0122: 4b                                              ; i32.gt_u
+0123: 04 40                                           ; if
+0125: 41 10                                           ; i32.const 16
+0127: 21 03                                           ; local.set 3 (levels = 16)
+0129: 0b                                              ; end
+; -- n1 = levels - 1 (1..15), stride = w + 4 --
+012a: 20 03                                           ; local.get 3 (levels)
+012c: 41 01                                           ; i32.const 1
+012e: 6b                                              ; i32.sub
+012f: 21 04                                           ; local.set 4 (n1)
+0131: 20 00                                           ; local.get 0 (w)
+0133: 41 04                                           ; i32.const 4
+0135: 6a                                              ; i32.add
+0136: 21 05                                           ; local.set 5 (stride)
+; -- kernel record kb = ((mode - 2) & 3) << 5; kc = KERNELS[kb] & 7; ksh = KERNELS[kb + 1] --
+0138: 20 02                                           ; local.get 2 (mode)
+013a: 41 02                                           ; i32.const 2
+013c: 6b                                              ; i32.sub
+013d: 41 03                                           ; i32.const 3
+013f: 71                                              ; i32.and
+0140: 41 05                                           ; i32.const 5
+0142: 74                                              ; i32.shl
+0143: 21 0e                                           ; local.set 14 (kb)
+0145: 20 0e                                           ; local.get 14 (kb)
+0147: 2d 00 80 06                                     ; i32.load8_u offset=0x300 (count)
+014b: 41 07                                           ; i32.const 7
+014d: 71                                              ; i32.and
+014e: 21 0f                                           ; local.set 15 (kc, table counts are 3..7)
+0150: 20 0e                                           ; local.get 14 (kb)
+0152: 2d 00 81 06                                     ; i32.load8_u offset=0x301 (shift)
+0156: 21 10                                           ; local.set 16 (ksh)
+; -- clear WORK (luma + error cells and the 2-cell zero border) --
+0158: 41 80 80 84 01                                  ; i32.const 0x210000
+015d: 41 00                                           ; i32.const 0
+015f: 41 80 80 80 01                                  ; i32.const 0x200000
+0164: fc 0b 00                                        ; memory.fill (WORK, 0, 2 MiB)
+; -- pass 1: WORK[(y + 2) stride + x + 2] = luma(IN[y w + x]) --
+0167: 41 00                                           ; i32.const 0
+0169: 21 07                                           ; local.set 7 (y = 0)
+016b: 41 00                                           ; i32.const 0
+016d: 21 08                                           ; local.set 8 (i = 0)
+016f: 20 05                                           ; local.get 5 (stride)
+0171: 41 01                                           ; i32.const 1
+0173: 74                                              ; i32.shl
+0174: 41 02                                           ; i32.const 2
+0176: 6a                                              ; i32.add
+0177: 21 09                                           ; local.set 9 (c = 2 stride + 2)
+0179: 03 40                                           ; loop $p1_row
+017b: 41 00                                           ; i32.const 0
+017d: 21 06                                           ; local.set 6 (x = 0)
+017f: 03 40                                           ; loop $p1_px
+0181: 20 08                                           ; local.get 8 (i)
+0183: 41 ff ff 0f                                     ; i32.const 0x3ffff
+0187: 71                                              ; i32.and
+0188: 41 02                                           ; i32.const 2
+018a: 74                                              ; i32.shl
+018b: 28 02 80 80 04                                  ; i32.load offset=0x10000 (IN pixel)
+0190: 21 0a                                           ; local.set 10 (p)
+0192: 20 09                                           ; local.get 9 (c)
+0194: 41 ff ff 1f                                     ; i32.const 0x7ffff
+0198: 71                                              ; i32.and
+0199: 41 02                                           ; i32.const 2
+019b: 74                                              ; i32.shl
+019c: 20 0a                                           ; local.get 10 (p)
+019e: 41 ff 01                                        ; i32.const 255
+01a1: 71                                              ; i32.and
+01a2: 20 0a                                           ; local.get 10 (p)
+01a4: 41 08                                           ; i32.const 8
+01a6: 76                                              ; i32.shr_u
+01a7: 41 ff 01                                        ; i32.const 255
+01aa: 71                                              ; i32.and
+01ab: 20 0a                                           ; local.get 10 (p)
+01ad: 41 10                                           ; i32.const 16
+01af: 76                                              ; i32.shr_u
+01b0: 41 ff 01                                        ; i32.const 255
+01b3: 71                                              ; i32.and
+01b4: 10 00                                           ; call 0 (luma)
+01b6: 36 02 80 80 84 01                               ; i32.store offset=0x210000 (WORK cell)
+01bc: 20 08                                           ; local.get 8 (i)
+01be: 41 01                                           ; i32.const 1
+01c0: 6a                                              ; i32.add
+01c1: 21 08                                           ; local.set 8 (i += 1)
+01c3: 20 09                                           ; local.get 9 (c)
+01c5: 41 01                                           ; i32.const 1
+01c7: 6a                                              ; i32.add
+01c8: 21 09                                           ; local.set 9 (c += 1)
+01ca: 20 06                                           ; local.get 6 (x)
+01cc: 41 01                                           ; i32.const 1
+01ce: 6a                                              ; i32.add
+01cf: 21 06                                           ; local.set 6 (x += 1)
+01d1: 20 06                                           ; local.get 6 (x)
+01d3: 20 00                                           ; local.get 0 (w)
+01d5: 49                                              ; i32.lt_u
+01d6: 0d 00                                           ; br_if $p1_px
+01d8: 0b                                              ; end
+01d9: 20 09                                           ; local.get 9 (c)
+01db: 41 04                                           ; i32.const 4
+01dd: 6a                                              ; i32.add
+01de: 21 09                                           ; local.set 9 (c += 4, skip right and left border)
+01e0: 20 07                                           ; local.get 7 (y)
+01e2: 41 01                                           ; i32.const 1
+01e4: 6a                                              ; i32.add
+01e5: 21 07                                           ; local.set 7 (y += 1)
+01e7: 20 07                                           ; local.get 7 (y)
+01e9: 20 01                                           ; local.get 1 (h)
+01eb: 49                                              ; i32.lt_u
+01ec: 0d 00                                           ; br_if $p1_row
+01ee: 0b                                              ; end
+; -- pass 2: quantize in raster order, diffuse error, OUT[i] = PAL[idx] --
+01ef: 41 00                                           ; i32.const 0
+01f1: 21 07                                           ; local.set 7 (y = 0)
+01f3: 41 00                                           ; i32.const 0
+01f5: 21 08                                           ; local.set 8 (i = 0)
+01f7: 20 05                                           ; local.get 5 (stride)
+01f9: 41 01                                           ; i32.const 1
+01fb: 74                                              ; i32.shl
+01fc: 41 02                                           ; i32.const 2
+01fe: 6a                                              ; i32.add
+01ff: 21 09                                           ; local.set 9 (c = 2 stride + 2)
+0201: 03 40                                           ; loop $p2_row
+0203: 41 00                                           ; i32.const 0
+0205: 21 06                                           ; local.set 6 (x = 0)
+0207: 03 40                                           ; loop $p2_px
+0209: 20 09                                           ; local.get 9 (c)
+020b: 41 ff ff 1f                                     ; i32.const 0x7ffff
+020f: 71                                              ; i32.and
+0210: 41 02                                           ; i32.const 2
+0212: 74                                              ; i32.shl
+0213: 28 02 80 80 84 01                               ; i32.load offset=0x210000 (WORK cell)
+0219: 21 0b                                           ; local.set 11 (v)
+021b: 20 02                                           ; local.get 2 (mode)
+021d: 45                                              ; i32.eqz
+021e: 04 40                                           ; if $mode0
+; -- mode 0: plain threshold, idx = quant(v, levels) --
+0220: 20 0b                                           ; local.get 11 (v)
+0222: 20 03                                           ; local.get 3 (levels)
+0224: 10 01                                           ; call 1 (quant)
+0226: 21 0c                                           ; local.set 12 (idx)
+0228: 05                                              ; else
+0229: 20 02                                           ; local.get 2 (mode)
+022b: 41 01                                           ; i32.const 1
+022d: 46                                              ; i32.eq
+022e: 04 40                                           ; if $mode1
+; -- mode 1: ordered Bayer, idx = (v n1 + BAYER[((y & 7) << 3) + (x & 7)]) /u 255 --
+0230: 20 0b                                           ; local.get 11 (v)
+0232: 20 04                                           ; local.get 4 (n1)
+0234: 6c                                              ; i32.mul
+0235: 20 07                                           ; local.get 7 (y)
+0237: 41 07                                           ; i32.const 7
+0239: 71                                              ; i32.and
+023a: 41 03                                           ; i32.const 3
+023c: 74                                              ; i32.shl
+023d: 20 06                                           ; local.get 6 (x)
+023f: 41 07                                           ; i32.const 7
+0241: 71                                              ; i32.and
+0242: 6a                                              ; i32.add
+0243: 2d 00 80 04                                     ; i32.load8_u offset=0x200 (BAYER threshold)
+0247: 6a                                              ; i32.add
+0248: 41 ff 01                                        ; i32.const 255
+024b: 6e                                              ; i32.div_u
+024c: 21 0c                                           ; local.set 12 (idx)
+024e: 05                                              ; else
+; -- modes 2..5: error diffusion with kernel record (mode - 2) & 3 --
+024f: 20 0b                                           ; local.get 11 (v)
+0251: 41 00                                           ; i32.const 0
+0253: 48                                              ; i32.lt_s
+0254: 04 40                                           ; if
+0256: 41 00                                           ; i32.const 0
+0258: 21 0b                                           ; local.set 11 (v = 0)
+025a: 0b                                              ; end
+025b: 20 0b                                           ; local.get 11 (v)
+025d: 41 ff 01                                        ; i32.const 255
+0260: 4a                                              ; i32.gt_s
+0261: 04 40                                           ; if
+0263: 41 ff 01                                        ; i32.const 255
+0266: 21 0b                                           ; local.set 11 (v = 255)
+0268: 0b                                              ; end
+0269: 20 0b                                           ; local.get 11 (c = clamped v)
+026b: 20 03                                           ; local.get 3 (levels)
+026d: 10 01                                           ; call 1 (quant)
+026f: 21 0c                                           ; local.set 12 (idx)
+0271: 20 0b                                           ; local.get 11 (c)
+0273: 20 0c                                           ; local.get 12 (idx)
+0275: 41 ff 01                                        ; i32.const 255
+0278: 6c                                              ; i32.mul
+0279: 20 04                                           ; local.get 4 (n1)
+027b: 6e                                              ; i32.div_u
+027c: 6b                                              ; i32.sub
+027d: 21 0d                                           ; local.set 13 (err = c - idx 255 / n1)
+027f: 41 00                                           ; i32.const 0
+0281: 21 11                                           ; local.set 17 (k = 0)
+0283: 02 40                                           ; block $k_done
+0285: 20 0f                                           ; local.get 15 (kc)
+0287: 45                                              ; i32.eqz
+0288: 0d 00                                           ; br_if $k_done
+028a: 03 40                                           ; loop $k_entry
+028c: 20 0e                                           ; local.get 14 (kb)
+028e: 20 11                                           ; local.get 17 (k)
+0290: 41 07                                           ; i32.const 7
+0292: 71                                              ; i32.and
+0293: 41 02                                           ; i32.const 2
+0295: 74                                              ; i32.shl
+0296: 6a                                              ; i32.add
+0297: 21 13                                           ; local.set 19 (ke = kb + 4 k)
+0299: 20 09                                           ; local.get 9 (c)
+029b: 20 13                                           ; local.get 19 (ke)
+029d: 2c 00 84 06                                     ; i32.load8_s offset=0x304 (dx)
+02a1: 6a                                              ; i32.add
+02a2: 20 13                                           ; local.get 19 (ke)
+02a4: 2d 00 85 06                                     ; i32.load8_u offset=0x305 (dy)
+02a8: 20 05                                           ; local.get 5 (stride)
+02aa: 6c                                              ; i32.mul
+02ab: 6a                                              ; i32.add
+02ac: 41 ff ff 1f                                     ; i32.const 0x7ffff
+02b0: 71                                              ; i32.and
+02b1: 41 02                                           ; i32.const 2
+02b3: 74                                              ; i32.shl
+02b4: 21 12                                           ; local.set 18 (t)
+02b6: 20 12                                           ; local.get 18 (t)
+02b8: 20 12                                           ; local.get 18 (t)
+02ba: 28 02 80 80 84 01                               ; i32.load offset=0x210000 (WORK target)
+02c0: 20 0d                                           ; local.get 13 (err)
+02c2: 20 13                                           ; local.get 19 (ke)
+02c4: 2d 00 86 06                                     ; i32.load8_u offset=0x306 (weight)
+02c8: 6c                                              ; i32.mul
+02c9: 20 10                                           ; local.get 16 (ksh)
+02cb: 75                                              ; i32.shr_s
+02cc: 6a                                              ; i32.add
+02cd: 36 02 80 80 84 01                               ; i32.store offset=0x210000 (WORK target)
+02d3: 20 11                                           ; local.get 17 (k)
+02d5: 41 01                                           ; i32.const 1
+02d7: 6a                                              ; i32.add
+02d8: 21 11                                           ; local.set 17 (k += 1)
+02da: 20 11                                           ; local.get 17 (k)
+02dc: 20 0f                                           ; local.get 15 (kc)
+02de: 49                                              ; i32.lt_u
+02df: 0d 00                                           ; br_if $k_entry
+02e1: 0b                                              ; end
+02e2: 0b                                              ; end
+02e3: 0b                                              ; end
+02e4: 0b                                              ; end
+; -- OUT[i] = PAL[idx & 15] as one u32 RGBA store --
+02e5: 20 08                                           ; local.get 8 (i)
+02e7: 41 ff ff 0f                                     ; i32.const 0x3ffff
+02eb: 71                                              ; i32.and
+02ec: 41 02                                           ; i32.const 2
+02ee: 74                                              ; i32.shl
+02ef: 20 0c                                           ; local.get 12 (idx)
+02f1: 41 0f                                           ; i32.const 15 (palette mask; quant already returns idx <= 15)
+02f3: 71                                              ; i32.and
+02f4: 41 02                                           ; i32.const 2
+02f6: 74                                              ; i32.shl
+02f7: 28 02 80 02                                     ; i32.load offset=0x100 (PAL entry)
+02fb: 36 02 80 80 44                                  ; i32.store offset=0x110000 (OUT pixel)
+0300: 20 08                                           ; local.get 8 (i)
+0302: 41 01                                           ; i32.const 1
+0304: 6a                                              ; i32.add
+0305: 21 08                                           ; local.set 8 (i += 1)
+0307: 20 09                                           ; local.get 9 (c)
+0309: 41 01                                           ; i32.const 1
+030b: 6a                                              ; i32.add
+030c: 21 09                                           ; local.set 9 (c += 1)
+030e: 20 06                                           ; local.get 6 (x)
+0310: 41 01                                           ; i32.const 1
+0312: 6a                                              ; i32.add
+0313: 21 06                                           ; local.set 6 (x += 1)
+0315: 20 06                                           ; local.get 6 (x)
+0317: 20 00                                           ; local.get 0 (w)
+0319: 49                                              ; i32.lt_u
+031a: 0d 00                                           ; br_if $p2_px
+031c: 0b                                              ; end
+031d: 20 09                                           ; local.get 9 (c)
+031f: 41 04                                           ; i32.const 4
+0321: 6a                                              ; i32.add
+0322: 21 09                                           ; local.set 9 (c += 4, skip right and left border)
+0324: 20 07                                           ; local.get 7 (y)
+0326: 41 01                                           ; i32.const 1
+0328: 6a                                              ; i32.add
+0329: 21 07                                           ; local.set 7 (y += 1)
+032b: 20 07                                           ; local.get 7 (y)
+032d: 20 01                                           ; local.get 1 (h)
+032f: 49                                              ; i32.lt_u
+0330: 0d 00                                           ; br_if $p2_row
+0332: 0b                                              ; end
+0333: 20 00                                           ; local.get 0 (w)
+0335: 20 01                                           ; local.get 1 (h)
+0337: 6c                                              ; i32.mul
+0338: 0f                                              ; return
+0339: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ; slack (unreachable)
+0349: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ; slack (unreachable)
+0359: 00 00 00 00 00 00 00 00 00 00 00 00             ; slack (44 B unreachable in total)
+0365: 0b                                              ; end
+
+; === Data section: seg 0 BAYER (64 B @ 0x200), seg 1 KERNELS (128 B @ 0x300) ===
+0366: 0b ce 81 80 80 00                               ; data section, padded size
+036c: 02                                              ; 2 active segments
+036d: 00 41 80 04 0b 40                               ; seg 0: mem 0, offset (i32.const 0x200), 64 bytes
+0373: 02 82 22 a2 0a 8a 2a aa                         ; BAYER row 0: M = 0 32 8 40 2 34 10 42, t = 4 M + 2
+037b: c2 42 e2 62 ca 4a ea 6a                         ; BAYER row 1: M = 48 16 56 24 50 18 58 26
+0383: 32 b2 12 92 3a ba 1a 9a                         ; BAYER row 2: M = 12 44 4 36 14 46 6 38
+038b: f2 72 d2 52 fa 7a da 5a                         ; BAYER row 3: M = 60 28 52 20 62 30 54 22
+0393: 0e 8e 2e ae 06 86 26 a6                         ; BAYER row 4: M = 3 35 11 43 1 33 9 41
+039b: ce 4e ee 6e c6 46 e6 66                         ; BAYER row 5: M = 51 19 59 27 49 17 57 25
+03a3: 3e be 1e 9e 36 b6 16 96                         ; BAYER row 6: M = 15 47 7 39 13 45 5 37
+03ab: fe 7e de 5e f6 76 d6 56                         ; BAYER row 7: M = 63 31 55 23 61 29 53 21
+03b3: 00 41 80 06 0b 80 01                            ; seg 1: mem 0, offset (i32.const 0x300), 128 bytes
+03ba: 04 04 00 00                                     ; k0 Floyd-Steinberg: count 4, shift 4 (/16)
+03be: 01 00 07 00 ff 01 03 00                         ; k0 (dx 1, dy 0, w 7) (dx -1, dy 1, w 3)
+03c6: 00 01 05 00 01 01 01 00                         ; k0 (dx 0, dy 1, w 5) (dx 1, dy 1, w 1)
+03ce: 00 00 00 00 00 00 00 00 00 00 00 00             ; k0 padding (3 unused entries)
+03da: 06 03 00 00                                     ; k1 Atkinson: count 6, shift 3 (/8)
+03de: 01 00 01 00 02 00 01 00                         ; k1 (dx 1, dy 0, w 1) (dx 2, dy 0, w 1)
+03e6: ff 01 01 00 00 01 01 00                         ; k1 (dx -1, dy 1, w 1) (dx 0, dy 1, w 1)
+03ee: 01 01 01 00 00 02 01 00                         ; k1 (dx 1, dy 1, w 1) (dx 0, dy 2, w 1)
+03f6: 00 00 00 00                                     ; k1 padding (1 unused entry)
+03fa: 03 02 00 00                                     ; k2 Sierra Lite: count 3, shift 2 (/4)
+03fe: 01 00 02 00 ff 01 01 00                         ; k2 (dx 1, dy 0, w 2) (dx -1, dy 1, w 1)
+0406: 00 01 01 00                                     ; k2 (dx 0, dy 1, w 1)
+040a: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ; k2 padding (4 unused entries)
+041a: 07 05 00 00                                     ; k3 Burkes: count 7, shift 5 (/32)
+041e: 01 00 08 00 02 00 04 00                         ; k3 (dx 1, dy 0, w 8) (dx 2, dy 0, w 4)
+0426: fe 01 02 00 ff 01 04 00                         ; k3 (dx -2, dy 1, w 2) (dx -1, dy 1, w 4)
+042e: 00 01 08 00 01 01 04 00                         ; k3 (dx 0, dy 1, w 8) (dx 1, dy 1, w 4)
+0436: 02 01 02 00                                     ; k3 (dx 2, dy 1, w 2)

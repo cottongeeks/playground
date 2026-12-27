@@ -1,0 +1,54 @@
+namespace gridlock
+
+/// `moves` lists the slides and `apply` judges them. They state the rules twice, so on random
+/// boards they must agree: every listed slide is legal, and every other slide is refused.
+test "moves and apply agree on random boards" (seed: u64, mut random: std.Tape) {
+    let b = random_board(mut random, 14)
+    let listed: Vec<Move> = []
+    b.moves(b.start, mut listed)
+    for i in 0..b.vehicles.len() {
+        for d in 0..11u64 {
+            let by = d.to_i8() - 5
+            let m = Move { car: i.to_u8(), by }
+            assert (b.apply(b.start, m) is .Some(_)) == listed.contains(m)
+        }
+    }
+}
+
+/// A counterexample is a real escape: it replays move by move, frees the red car at the end,
+/// and never earlier, because the walk is breadth-first.
+test "every solution replays and is shortest" (seed: u64, mut random: std.Tape) {
+    let b = random_board(mut random, 14)
+    let moves = match solve(b).verdict {
+        .Solved { moves } => moves,
+        .Impossible => {
+            // A proof of no escape: the start is not an escape either.
+            assert !b.escaped(b.start)
+            return
+        },
+        .Undecided { .. } => {
+            assert false
+            return
+        },
+    }
+    let s = b.start
+    for k in 0..moves.len() {
+        assert !b.escaped(s)
+        let .Some(next) = b.apply(s, moves[k]) else {
+            assert false
+            return
+        }
+        s = next
+    }
+    assert b.escaped(s)
+}
+
+test "forging keeps the hardest first" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let found = forge(1, 24)
+        assert found.len() > 0
+        for k in 1..found.len() {
+            assert found[k - 1].moves >= found[k].moves
+        }
+    }
+}

@@ -1,0 +1,109 @@
+namespace gridlock
+
+/// Solves Rush Hour by asking a model checker to prove the red car can never escape.
+@derive(cli.Command)
+@cli.Command(name: "gridlock")
+pub struct Args {
+    @cli.Command(positional: true, help: "Deck files: one 36-cell board per line, then its name")
+    decks: Vec<str>,
+    @cli.Command(help: "Print one JSON report per puzzle")
+    json: bool,
+    @cli.Command(help: "Animate each solution in the terminal")
+    play: bool,
+    @cli.Command(help: "Write the longest solution as an SVG film strip to this file", default: "")
+    svg: str,
+    @cli.Command(help: "Forge this many random boards and print the hardest as a deck", default: "0")
+    forge: u64,
+    @cli.Command(help: "First seed for --forge", default: "1")
+    seed: u64,
+}
+
+priv fn count(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+priv fn millis(micros: u64) -> str {
+    let tenths = (micros + 50) / 100
+    "${tenths / 10}.${tenths % 10} ms"
+}
+
+/// Replays a solution in place: a caption line and the board, redrawn after every slide.
+priv fn play(e: Entry, moves: Vec<Move>) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let b = e.board
+    std.sys.Stdio.write_out("\x1b[2K  ${e.name}: start\n${b.ansi(b.start, .None)}")?
+    let s = b.start
+    for k in 0..moves.len() {
+        std.sys.Clock.sleep(std.time.millis(220))
+        let m = moves[k]
+        s = b.apply(s, m) ?? s
+        let label = b.vehicles[m.car.to_u64()].label
+        std.sys.Stdio.write_out("\x1b[9A\x1b[2K  ${e.name}: move ${k + 1}/${moves.len()}  ${b.move_name(m)}\n${b.ansi(s, .Some(label))}")?
+    }
+    std.sys.Stdio.write_out("  the red car drives out.\n\n")?
+}
+
+priv fn print_forge(a: Args) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t0 = std.sys.Clock.now()
+    let found = forge(a.seed, a.forge)
+    let micros = (std.sys.Clock.now() - t0) / 1000
+    std.sys.Stdio.write_out("# forged ${a.forge} boards from seed ${a.seed} on ${std.tasks.Tasks.width()} threads in ${millis(micros)}; ${found.len()} solvable, hardest first\n")?
+    for k in 0..std.num.min(found.len(), 5) {
+        let f = found[k]
+        std.sys.Stdio.write_out("${f.board.notation(f.board.start)} seed-${f.seed} ${f.moves}-moves\n")?
+    }
+}
+
+priv fn run(a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, DeckError } {
+    if a.forge > 0 { return print_forge(a)? }
+    let deck: Vec<Entry> = []
+    for path in a.decks {
+        for e in move load_deck(path)? { deck.push(move e) }
+    }
+    let reports = solve_deck(deck)
+    let longest: Option<u64> = .None
+    for k in 0..reports.len() {
+        let r = reports[k]
+        if a.json {
+            std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
+        } else if r.verdict == "solved" {
+            let line = std.text.join(r.moves, " ")
+            std.sys.Stdio.write_out("${r.name}: solved in ${count(r.moves.len(), "move", "moves")} (${count(r.states, "position", "positions")}, ${millis(r.micros)})\n  $line\n")?
+        } else if r.verdict == "impossible" {
+            std.sys.Stdio.write_out("${r.name}: impossible, proved: the red car is stuck in ${count(r.states, "position it can reach", "positions it can reach")} (${millis(r.micros)})\n")?
+        } else {
+            std.sys.Stdio.write_out("${r.name}: undecided\n")?
+        }
+        if r.verdict != "solved" { continue }
+        if !(longest is .Some(best) && reports[best].moves.len() >= r.moves.len()) { longest = .Some(k) }
+        if !a.play { continue }
+        let e = deck[k]
+        let .Solved { moves } = solve(e.board).verdict else { continue }
+        play(e, moves)?
+    }
+    if a.svg.is_empty() { return }
+    let .Some(best) = longest else { return }
+    let e = deck[best]
+    let .Solved { moves } = solve(e.board).verdict else { return }
+    std.sys.write_text(a.svg, e.board.film_strip(moves, reports[best].states, 13))?
+    std.sys.Stdio.write_out("wrote ${e.name} to ${a.svg}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    try {
+        let a = cli.parse<Args>(std.os.args())?
+        provide { std.tasks.PoolTasks } { run(a)? }
+        0
+    } catch {
+        DeckError { line, why } => {
+            std.sys.Stdio.eprintln("gridlock: deck line $line: ${why.text()}")
+            1
+        },
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("gridlock: cannot read or write $path")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("gridlock: a deck file is not UTF-8")
+            1
+        },
+        u => cli.report(u),
+    }
+}

@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>gridlock · Rush Hour, solved by a failed proof</title>
+<style>
+  :root {
+    --bg: #12111a; --panel: #1d1b26; --ink: #eeeaf8; --dim: #8f8aa6; --line: #2c2a39;
+    --red: #e63946; --ok: #90be6d; --cell: min(64px, calc((100vw - 56px) / 6));
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); min-height: 100vh; display: flex; justify-content: center; }
+  main { width: min(760px, 100%); padding: 28px 20px 48px; }
+  h1 { margin: 0; font-size: 30px; letter-spacing: -0.5px; }
+  h1 span { color: var(--red); }
+  .tag { color: var(--dim); margin: 6px 0 22px; font-size: 14px; line-height: 1.5; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+  button { font: inherit; font-size: 13px; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+    border-radius: 999px; padding: 7px 13px; cursor: pointer; }
+  button:hover { border-color: #4a4660; }
+  button.main { background: var(--red); border-color: var(--red); color: #fff; font-weight: 600; }
+  button:disabled { opacity: 0.45; cursor: default; }
+  .stage { display: flex; gap: 26px; flex-wrap: wrap; align-items: flex-start; }
+  .board { position: relative; width: calc(var(--cell) * 6 + 16px); height: calc(var(--cell) * 6 + 16px);
+    background: var(--panel); border-radius: 14px; padding: 8px; touch-action: none; user-select: none;
+    background-image: radial-gradient(circle, #2e2b3d 1.5px, transparent 1.6px);
+    background-size: var(--cell) var(--cell); background-position: calc(8px + var(--cell) / 2) calc(8px + var(--cell) / 2); }
+  .exit { position: absolute; right: -9px; top: calc(8px + var(--cell) * 2 + 8px); width: 9px; height: calc(var(--cell) - 16px);
+    background: var(--red); border-radius: 0 4px 4px 0; opacity: 0.7; }
+  .car { position: absolute; border-radius: 9px; display: flex; align-items: center; justify-content: center;
+    font-weight: 700; color: rgba(20, 20, 30, 0.75); font-size: 15px; cursor: grab;
+    transition: left 0.2s cubic-bezier(.3,.7,.3,1), top 0.2s cubic-bezier(.3,.7,.3,1), box-shadow 0.2s;
+    box-shadow: inset 0 -3px 0 rgba(0,0,0,0.18); }
+  .car.drag { transition: none; cursor: grabbing; z-index: 2; box-shadow: 0 8px 20px rgba(0,0,0,0.45), inset 0 -3px 0 rgba(0,0,0,0.18); }
+  .car.moved { box-shadow: 0 0 0 2px #fff, inset 0 -3px 0 rgba(0,0,0,0.18); }
+  .car.nope { animation: nope 0.25s; }
+  @keyframes nope { 25% { translate: -4px 0; } 75% { translate: 4px 0; } }
+  .wall { position: absolute; border-radius: 6px; background: repeating-linear-gradient(45deg, #34313f 0 6px, #2a2835 6px 12px); }
+  .board.won .car[data-l="A"] { left: calc(8px + var(--cell) * 7) !important; opacity: 0; transition: left 0.6s ease-in, opacity 0.6s 0.3s; }
+  .side { flex: 1; min-width: 260px; }
+  .claim { background: var(--panel); border-radius: 12px; padding: 14px 16px; font-size: 13px; line-height: 1.55; }
+  .claim .q { color: var(--dim); }
+  .claim .v { margin-top: 8px; font-size: 14px; }
+  .claim .v.refuted { color: var(--ok); }
+  .claim .v.proved { color: #f4a261; }
+  .claim .v.bad { color: var(--red); }
+  .buttons { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0; }
+  .moves { display: flex; flex-wrap: wrap; gap: 4px; font-size: 12px; }
+  .moves span { padding: 2px 6px; border-radius: 5px; background: #24222f; color: var(--dim); }
+  .moves span.done { color: var(--ink); background: #2f2c3d; }
+  .moves span.now { background: var(--red); color: #fff; }
+  .meta { color: var(--dim); font-size: 12px; margin-top: 14px; line-height: 1.6; }
+  input { width: 100%; font: inherit; font-size: 12px; background: var(--panel); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 10px; margin-top: 6px; }
+  .count { color: var(--dim); font-size: 13px; margin-top: 10px; }
+  a { color: #8ecae6; }
+</style>
+</head>
+<body>
+<main>
+  <h1>grid<span>lock</span></h1>
+  <p class="tag">Rush Hour, solved by a failed proof. Drag the cars. When you give up, ask Blood's model checker to prove
+    “the red car never escapes”. If the claim is false, the checker's shortest counterexample is the solution.</p>
+  <div class="chips" id="chips"></div>
+  <div class="stage">
+    <div class="board" id="board"><div class="exit"></div></div>
+    <div class="side">
+      <div class="claim">
+        <div class="q">claim: <b>the red car never escapes</b></div>
+        <div class="v" id="verdict">not checked yet</div>
+      </div>
+      <div class="buttons">
+        <button class="main" id="solve">Prove it</button>
+        <button id="hint">Hint</button>
+        <button id="play" disabled>Play counterexample</button>
+        <button id="reset">Reset</button>
+      </div>
+      <div class="moves" id="moves"></div>
+      <div class="count" id="count"></div>
+      <label class="meta">board in Fogleman notation (paste your own)
+        <input id="notation" spellcheck="false" maxlength="36"></label>
+      <div class="meta" id="about"></div>
+    </div>
+  </div>
+</main>
+<script>
+const PALETTE = [0xe63946, 0xf4a261, 0x2a9d8f, 0xe9c46a, 0x8ecae6, 0xb5838d, 0x9d4edd, 0x90be6d,
+                 0xf28482, 0x84a59d, 0xffb703, 0x219ebc, 0xc77dff, 0xa7c957, 0xff8fab, 0x4cc9f0];
+const PRESETS = [
+  ["the hardest one", "GBBoLoGHIoLMGHIAAMCCCKoMooJKDDEEJFFo"],
+  ["forged, 17 moves", "oBoHDDCBoHEoCAAoEoCIGGEooIFooooIFJJJ"],
+  ["forged, 14 moves", "KDDDooKoHBoCAAHBoCIIHoooJEEEoGJoFFFG"],
+  ["one truck", "ooBoooooBoooAABooooooooooooooooooooo"],
+  ["sealed", "ooooBoooooBoAAooBoooooCoooooCoooooCo"],
+];
+const IMPOSSIBLE = 0x80000000, UNDECIDED = 0x40000000, BAD = 0x20000000;
+const BAD_WHY = ["", "a board is 36 cells", "use o . x or letters", "every letter must be one straight car or truck",
+  "at most 16 vehicles", "the red car A is missing", "the red car A must lie across row 3"];
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+let wasm, IN, OUT, start, board, plan = null, step = 0, moved = null, busy = false;
+
+async function load() {
+  const embedded = document.getElementById("wasm-b64");
+  const bytes = embedded
+    ? Uint8Array.from(atob(embedded.textContent.trim()), c => c.charCodeAt(0))
+    : await (await fetch("gridlock.wasm")).arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  wasm = instance.exports;
+  wasm.__wasm_call_ctors?.();
+  IN = wasm.blood_alloc(64, 16) >>> 0;
+  OUT = wasm.blood_alloc(4096, 16) >>> 0;
+  $("about").innerHTML = `The rules, the solver and the puzzle forge are Blood, compiled to one ${(bytes.byteLength / 1024).toFixed(0)} KB
+    WebAssembly module with no imports. This page only draws what <code>gridlock_slide</code>, <code>gridlock_solve</code>
+    and <code>gridlock_forge</code> answer.`;
+}
+
+const mem = (p, n) => new Uint8Array(wasm.memory.buffer, p, n);
+function put(cells) { mem(IN, 36).set(enc.encode(cells.padEnd(36, "o").slice(0, 36))); }
+function slide(cells, label, by) {
+  put(cells);
+  const r = wasm.gridlock_slide(IN, 36, label.charCodeAt(0), by, OUT, 36);
+  return r === 1 || r === 2 ? { cells: dec.decode(mem(OUT, 36).slice()), free: r === 2 } : null;
+}
+function solve(cells) {
+  put(cells);
+  const t0 = performance.now();
+  const r = wasm.gridlock_solve(IN, 36, OUT, 4096) >>> 0;
+  const ms = performance.now() - t0;
+  const m = mem(OUT, 4096);
+  const states = m[0] | m[1] << 8 | m[2] << 16 | m[3] << 24;
+  if (r & BAD) return { bad: BAD_WHY[r & 0xff] || "not a board" };
+  if (r === IMPOSSIBLE) return { impossible: true, states, ms };
+  if (r === UNDECIDED) return { undecided: true, states, ms };
+  const moves = [];
+  for (let k = 0; k < r; k++) moves.push({ label: String.fromCharCode(m[4 + 2 * k]), by: (m[5 + 2 * k] << 24) >> 24 });
+  return { moves, states, ms };
+}
+
+// Drawing only: where each letter sits, read off the notation.
+function vehicles(cells) {
+  const seen = {};
+  for (let i = 0; i < 36; i++) {
+    const c = cells[i];
+    if (c === "o" || c === ".") continue;
+    const r = Math.floor(i / 6), col = i % 6;
+    (seen[c] ||= { l: c, r0: r, c0: col, r1: r, c1: col });
+    const v = seen[c];
+    v.r1 = Math.max(v.r1, r); v.c1 = Math.max(v.c1, col);
+  }
+  return Object.values(seen);
+}
+function cellPx() { return ($("board").clientWidth - 16) / 6; }
+
+function draw() {
+  const el = $("board");
+  const keep = new Set();
+  for (const v of vehicles(board)) {
+    const id = "v-" + v.l;
+    keep.add(id);
+    let d = document.getElementById(id);
+    if (!d) {
+      d = document.createElement("div");
+      d.id = id; d.dataset.l = v.l;
+      if (v.l === "x") d.className = "wall";
+      else {
+        d.className = "car";
+        d.textContent = v.l;
+        d.style.background = "#" + PALETTE[(v.l.charCodeAt(0) - 65) & 15].toString(16).padStart(6, "0");
+        d.addEventListener("pointerdown", grab);
+      }
+      el.appendChild(d);
+    }
+    const inset = v.l === "x" ? 2 : 3;
+    d.style.left = `calc(8px + var(--cell) * ${v.c0} + ${inset}px)`;
+    d.style.top = `calc(8px + var(--cell) * ${v.r0} + ${inset}px)`;
+    d.style.width = `calc(var(--cell) * ${v.c1 - v.c0 + 1} - ${2 * inset}px)`;
+    d.style.height = `calc(var(--cell) * ${v.r1 - v.r0 + 1} - ${2 * inset}px)`;
+    d.dataset.across = v.r0 === v.r1 ? "1" : "";
+    d.classList.toggle("moved", v.l === moved);
+  }
+  for (const d of [...el.querySelectorAll(".car,.wall")]) if (!keep.has(d.id)) d.remove();
+  $("notation").value = board;
+}
+
+function setBoard(cells) {
+  start = board = cells;
+  plan = null; step = 0; moved = null;
+  $("board").classList.remove("won");
+  $("verdict").textContent = "not checked yet"; $("verdict").className = "v";
+  $("moves").innerHTML = ""; $("count").textContent = "";
+  $("play").disabled = true;
+  const check = solve(cells);
+  if (check.bad) { $("verdict").textContent = "not a board: " + check.bad; $("verdict").className = "v bad"; }
+  [...$("board").querySelectorAll(".car,.wall")].forEach(d => d.remove());
+  draw();
+}
+
+let yours = 0;
+function apply(m, fromPlan) {
+  const r = slide(board, m.label, m.by);
+  if (!r) return false;
+  board = r.cells; moved = m.label;
+  if (!fromPlan) { yours++; plan = null; $("play").disabled = true; markMoves(); }
+  $("count").textContent = `${yours} move${yours === 1 ? "" : "s"} by you`;
+  draw();
+  if (r.free) {
+    $("board").classList.add("won");
+    $("verdict").textContent = fromPlan ? "the red car drives out." : "you got it out!";
+    $("verdict").className = "v refuted";
+  }
+  return true;
+}
+
+function grab(ev) {
+  if (busy || $("board").classList.contains("won")) return;
+  const d = ev.currentTarget, label = d.dataset.l, across = !!d.dataset.across;
+  // Ask Blood which slides are legal for this vehicle before the drag starts.
+  let lo = 0, hi = 0;
+  for (let by = -1; by >= -5 && slide(board, label, by); by--) lo = by;
+  for (let by = 1; by <= 5 && slide(board, label, by); by++) hi = by;
+  const cell = cellPx(), x0 = ev.clientX, y0 = ev.clientY;
+  d.setPointerCapture(ev.pointerId);
+  d.classList.add("drag");
+  let off = 0;
+  const move = e => {
+    off = Math.max(lo * cell, Math.min(hi * cell, across ? e.clientX - x0 : e.clientY - y0));
+    d.style.transform = across ? `translateX(${off}px)` : `translateY(${off}px)`;
+  };
+  const up = () => {
+    d.removeEventListener("pointermove", move);
+    d.removeEventListener("pointerup", up);
+    d.removeEventListener("pointercancel", up);
+    d.classList.remove("drag");
+    d.style.transform = "";
+    const by = Math.round(off / cell);
+    if (by !== 0) apply({ label, by }, false);
+    else if (lo === 0 && hi === 0) { d.classList.remove("nope"); void d.offsetWidth; d.classList.add("nope"); }
+  };
+  d.addEventListener("pointermove", move);
+  d.addEventListener("pointerup", up);
+  d.addEventListener("pointercancel", up);
+}
+
+function markMoves() {
+  const box = $("moves");
+  if (!plan) { box.innerHTML = ""; return; }
+  box.innerHTML = plan.moves.map((m, k) => `<span class="${k < step ? "done" : k === step ? "now" : ""}">${m.text}</span>`).join("");
+}
+
+function prove() {
+  const r = solve(board);
+  const v = $("verdict");
+  if (r.bad) { v.textContent = "not a board: " + r.bad; v.className = "v bad"; return null; }
+  if (r.impossible) {
+    v.innerHTML = `✓ proved. The red car is stuck in all ${r.states.toLocaleString()} positions it can reach (${r.ms.toFixed(1)} ms). No solution exists.`;
+    v.className = "v proved"; return null;
+  }
+  if (r.undecided) { v.textContent = "undecided"; v.className = "v bad"; return null; }
+  if (r.moves.length === 0) { v.textContent = "the red car is already free."; v.className = "v refuted"; return null; }
+  v.innerHTML = `✗ refuted after ${r.states.toLocaleString()} positions (${r.ms.toFixed(1)} ms). The shortest counterexample takes ${r.moves.length} move${r.moves.length === 1 ? "" : "s"}:`;
+  v.className = "v refuted";
+  let cells = board;
+  r.moves.forEach(m => {
+    const vv = vehicles(cells).find(x => x.l === m.label);
+    m.text = m.label + (vv.r0 === vv.r1 ? (m.by > 0 ? ">" : "<") : (m.by > 0 ? "v" : "^")) + Math.abs(m.by);
+    cells = slide(cells, m.label, m.by).cells;
+  });
+  plan = r; step = 0; markMoves();
+  $("play").disabled = false;
+  return r;
+}
+
+async function play() {
+  if (!plan || busy) return;
+  busy = true; $("play").disabled = true;
+  while (plan && step < plan.moves.length) {
+    markMoves();
+    await new Promise(res => setTimeout(res, 330));
+    if (!apply(plan.moves[step], true)) break;
+    step++;
+  }
+  markMoves();
+  busy = false;
+}
+
+$("solve").onclick = () => { if (!busy) prove(); };
+$("hint").onclick = () => {
+  if (busy || $("board").classList.contains("won")) return;
+  const r = prove();
+  if (r) { apply(r.moves[0], true); step = 1; markMoves(); }
+};
+$("play").onclick = play;
+$("reset").onclick = () => { if (!busy) { yours = 0; setBoard(start); } };
+$("notation").onchange = e => { yours = 0; setBoard(e.target.value.trim()); };
+
+load().then(() => {
+  const chips = $("chips");
+  for (const [label, cells] of PRESETS) {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.onclick = () => { if (!busy) { yours = 0; setBoard(cells); } };
+    chips.appendChild(b);
+  }
+  const forge = document.createElement("button");
+  forge.textContent = "forge a new one";
+  forge.onclick = () => {
+    if (busy) return;
+    const seed = (Math.random() * 1e9) >>> 0;
+    const n = wasm.gridlock_forge(seed, 300, OUT, 36);
+    if (!n) return;
+    yours = 0;
+    setBoard(dec.decode(mem(OUT, 36).slice()));
+    $("verdict").textContent = `forged from seed ${seed}: the hardest of 300 random boards. Blood says it takes ${n} moves.`;
+  };
+  chips.appendChild(forge);
+  setBoard(PRESETS[0][1]);
+});
+</script>
+</body>
+</html>

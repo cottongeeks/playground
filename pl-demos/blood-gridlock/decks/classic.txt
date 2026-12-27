@@ -1,0 +1,12 @@
+# gridlock deck: one 36-cell board per line, row by row, then its name.
+# 'o' or '.' is empty, 'x' is a wall, each letter is one car (2 cells) or truck (3 cells).
+# 'A' is the red car. It must lie across row 3, and the exit is on that row's right edge.
+
+ooooooooooooAAoooooooooooooooooooooo open road
+ooBoooooBoooAABoooooooooooooooooooo. one truck in the way
+....B.....B.AA..B.....C.....C.....C. sealed by two trucks
+ooxoooooxoooAAxooooooooooooooooooooo a wall you cannot move
+
+# The hardest 6x6 puzzle in Michael Fogleman's database of every Rush Hour position
+# (https://www.michaelfogleman.com/rush/). It needs 51 moves.
+GBBoLoGHIoLMGHIAAMCCCKoMooJKDDEEJFFo the hardest one

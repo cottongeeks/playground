@@ -1,0 +1,7 @@
+Package {
+    name: "gridlock"
+    version: "0.1.0"
+    entry: "gridlock.main"
+    deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi { symbols: ["gridlock_*"] }
+}

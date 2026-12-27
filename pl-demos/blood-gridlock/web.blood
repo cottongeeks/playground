@@ -1,0 +1,77 @@
+namespace gridlock
+
+// The browser page calls these two exports. Blood owns every rule: the page only draws what
+// they answer. A board crosses as its 36-byte notation.
+
+/// Sentinel results of `gridlock_solve` (a solved board returns its move count instead).
+pub const WEB_IMPOSSIBLE: u32 = 0x8000_0000
+pub const WEB_UNDECIDED: u32 = 0x4000_0000
+pub const WEB_BAD_BOARD: u32 = 0x2000_0000
+
+priv fn bad_code(b: BadBoard) -> u32 {
+    match b { .Length => 1, .Symbol => 2, .Shape => 3, .TooMany => 4, .NoRedCar => 5, .RedCarOffExitRow => 6 }
+}
+
+priv fn board_of(cells: [u8]) -> Board fails { BadBoard } {
+    let text = std.text.from_utf8_slice(cells) ?? ""
+    Board.parse(text)?
+}
+
+/// Solves `cells`. `out[0..4]` gets the number of positions checked (little-endian), then two
+/// bytes per move: the vehicle's letter and the signed distance. Returns the move count, or
+/// `WEB_IMPOSSIBLE` (the checker proved no escape), `WEB_UNDECIDED`, or `WEB_BAD_BOARD | code`.
+@export("gridlock_solve")
+pub fn web_solve(cells: [u8], mut out: [u8]) -> u32 {
+    let b = board_of(cells) catch { why => return WEB_BAD_BOARD | bad_code(why) }
+    let found = solve(b)
+    if out.len() >= 4 {
+        let n = found.states.to_u32()
+        for k in 0..4u32 { out[k.to_u64()] = ((n >> (k * 8)) & 255).to_u8() }
+    }
+    match found.verdict {
+        .Solved { moves } => {
+            if out.len() < 4 + 2 * moves.len() { return WEB_UNDECIDED }
+            for k in 0..moves.len() {
+                out[4 + 2 * k] = b.vehicles[moves[k].car.to_u64()].label
+                out[5 + 2 * k] = moves[k].by.to_u8()
+            }
+            moves.len().to_u32()
+        },
+        .Impossible => WEB_IMPOSSIBLE,
+        .Undecided { .. } => WEB_UNDECIDED,
+    }
+}
+
+/// Forges `count` random boards from `seed` and writes the hardest one's 36-byte board into
+/// `out`. Returns its move count, or 0 when none was solvable. The page has one thread, so this
+/// loops over `forge_one` instead of pulling a task pool into the module.
+@export("gridlock_forge")
+pub fn web_forge(seed: u32, count: u32, mut out: [u8]) -> u32 {
+    if out.len() < 36 { return 0 }
+    let best = forge_one(seed.to_u64())
+    for k in 1..std.num.min(count, 2000).to_u64() {
+        let f = forge_one(seed.to_u64() + k)
+        if f.moves > best.moves { best = f }
+    }
+    if best.moves == 0 { return 0 }
+    let text = best.board.notation(best.board.start)
+    for k in 0..36u64 { out[k] = text.byte(k) }
+    best.moves.to_u32()
+}
+
+/// Slides vehicle `label` by `by` cells. When the slide is legal, writes the new 36-byte board
+/// into `out` and returns 1, or 2 when the red car is now free. Returns 0 for an illegal slide
+/// and `WEB_BAD_BOARD | code` when `cells` is not a board.
+@export("gridlock_slide")
+pub fn web_slide(cells: [u8], label: u32, by: i32, mut out: [u8]) -> u32 {
+    let b = board_of(cells) catch { why => return WEB_BAD_BOARD | bad_code(why) }
+    if out.len() < 36 || by < -5 || by > 5 { return 0 }
+    for i in 0..b.vehicles.len() {
+        if b.vehicles[i].label.to_u32() != label { continue }
+        let .Some(s) = b.apply(b.start, Move { car: i.to_u8(), by: by.to_i8() }) else { return 0 }
+        let text = b.notation(s)
+        for k in 0..36u64 { out[k] = text.byte(k) }
+        return if b.escaped(s) { 2 } else { 1 }
+    }
+    0
+}

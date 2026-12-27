@@ -1,0 +1,87 @@
+namespace gridlock
+
+/// One named puzzle from a deck file.
+pub struct Entry {
+    pub name: str
+    pub board: Board
+}
+
+/// A deck line that is not a puzzle.
+@derive(Copy, Eq)
+pub struct DeckError {
+    pub line: u64
+    pub why: BadBoard
+}
+
+/// What one solve found, ready for `std.json.encode`.
+@derive(std.Json)
+pub struct Report {
+    pub name: str
+    pub board: str
+    /// `solved`, `impossible` or `undecided`.
+    pub verdict: str
+    pub moves: Vec<str>
+    /// Distinct positions the model checker visited.
+    pub states: u64
+    /// Wall time of the solve, from whatever `std.sys.Clock` the caller provided.
+    pub micros: u64
+}
+
+/// Reads a deck: one puzzle per line as a 36-cell board, and anything else on the line as its
+/// name. Blank lines and lines starting with `#` are skipped. Fogleman's database lines
+/// (`moves board cluster`) parse too.
+pub fn parse_deck(text: str) -> Vec<Entry> fails { DeckError } {
+    let deck: Vec<Entry> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let cells = ""
+        let name = ""
+        let words = line.split(" ")
+        for word in words {
+            if word.is_empty() { continue }
+            if cells.is_empty() && word.len() == 36 {
+                cells = word.clone()
+            } else {
+                if !name.is_empty() { name.push(" ") }
+                name.push(word)
+            }
+        }
+        if cells.is_empty() { fail DeckError { line: i + 1, why: .Length } }
+        let board = Board.parse(cells) catch { why => fail DeckError { line: i + 1, why } }
+        if name.is_empty() { name = "puzzle ${deck.len() + 1}" }
+        deck.push(Entry { name, board })
+    }
+    deck
+}
+
+/// Loads a deck file from whatever file system the caller provides.
+pub fn load_deck(path: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, DeckError } {
+    parse_deck(std.sys.Fs.read_text(path)?)?
+}
+
+/// Solves one entry and times it with the caller's clock.
+pub fn report(e: Entry) -> Report needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let found = solve(e.board)
+    let micros = (std.sys.Clock.now() - t0) / 1000
+    let board = e.board.notation(e.board.start)
+    match found.verdict {
+        .Solved { moves } => Report {
+            name: e.name.clone(),
+            board,
+            verdict: "solved",
+            moves: [e.board.move_name(m) for m in moves],
+            states: found.states,
+            micros,
+        },
+        .Impossible => Report { name: e.name.clone(), board, verdict: "impossible", moves: [], states: found.states, micros },
+        .Undecided { .. } => Report { name: e.name.clone(), board, verdict: "undecided", moves: [], states: found.states, micros },
+    }
+}
+
+/// Solves every puzzle at once on the caller's task pool, keeping deck order.
+pub fn solve_deck(deck: Vec<Entry>) -> Vec<Report> needs { std.tasks.Tasks, std.sys.Clock } {
+    std.tasks.par_map(deck) { e => report(e) }
+}

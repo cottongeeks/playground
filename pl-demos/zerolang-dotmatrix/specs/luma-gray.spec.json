@@ -1,0 +1,18 @@
+{
+  "schema": "zerolang-spec-v1",
+  "params": [
+    { "name": "r", "kind": "int", "sort": "u32" },
+    { "name": "g", "kind": "int", "sort": "u32" },
+    { "name": "b", "kind": "int", "sort": "u32" }
+  ],
+  "returns": [{ "name": "y", "sort": "u32" }],
+  "requires": [
+    { "op": "ule", "a": { "op": "param", "name": "r" }, "b": { "op": "lit", "sort": "u32", "v": 255 } },
+    { "op": "eq", "a": { "op": "param", "name": "g" }, "b": { "op": "param", "name": "r" } },
+    { "op": "eq", "a": { "op": "param", "name": "b" }, "b": { "op": "param", "name": "r" } }
+  ],
+  "ensures": [
+    { "op": "mem_unchanged_all" },
+    { "op": "eq", "a": { "op": "result", "name": "y" }, "b": { "op": "param", "name": "r" } }
+  ]
+}
