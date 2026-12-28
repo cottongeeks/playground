@@ -12,7 +12,9 @@ An 8-second stop-motion clay film made with [claymation](https://github.com/four
 You need Node 22 or newer and ffmpeg. The renderer lives in the claymation skill folder:
 
 ```bash
-git clone https://github.com/fournarin/claymation && cd claymation/skills/claymation && npm install
+git clone https://github.com/fournarin/claymation
+cd claymation/skills/claymation
+npm install
 S=<this folder>/scenes/programmer.js
 # One frame, to check a pose
 node scripts/render.mjs $S --still 4.6 --out out/programmer
