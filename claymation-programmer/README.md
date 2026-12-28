@@ -14,9 +14,12 @@ You need Node 22 or newer and ffmpeg. The renderer lives in the claymation skill
 ```bash
 git clone https://github.com/fournarin/claymation && cd claymation/skills/claymation && npm install
 S=<this folder>/scenes/programmer.js
-node scripts/render.mjs $S --still 4.6 --out out/programmer                   # one frame, to check a pose
-node scripts/render.mjs $S --webp --width 640 --out out/programmer            # the README's WebP (about 11 minutes)
-node scripts/render.mjs $S --mp4 --size fullhd --out out/programmer           # a 1920x1080 MP4 (about 25 minutes)
+# One frame, to check a pose
+node scripts/render.mjs $S --still 4.6 --out out/programmer
+# The README's WebP (about 11 minutes)
+node scripts/render.mjs $S --webp --width 640 --out out/programmer
+# A 1920x1080 MP4 (about 25 minutes)
+node scripts/render.mjs $S --mp4 --size fullhd --out out/programmer
 ```
 
 Each render also leaves its frames as PNGs in `out/programmer-frames/`, which you can delete afterwards.
