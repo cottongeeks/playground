@@ -1,0 +1,1340 @@
+; snow — hand-authored wasm32-browser physics for a snowy summit: the snowpack, falling snow, and chimney smoke
+; Exports memory (12 pages = 768 KiB, min = max, zero imports) and five functions:
+; height(gx, gz) -> ground + snow at grid coordinates, bilinear
+; stamp(cx, cz, dx, dz, a, b, depth, rim) -> cells dented; presses an oriented ellipse into the snow and heaps a rim
+; settle(j0, rows, k, talus, fall, cap) -> transfers; slumps snow steeper than talus and refills hollows toward cap
+; flakes(dt, t, wx, wz, cx, cy, cz) -> moves 4096 snowflakes four at a time (f32x4) and wraps them around the camera
+; smoke(dt, t, wx, wz, ox, oy, oz) -> moves 128 smoke puffs up from the chimney and respawns the old ones
+; Memory map: GROUND 0x010000 and SNOW 0x050000 (256 x 256 f32 cells, index (j << 8) + i),
+; FLAKE X/Y/Z/P 0x090000/0x094000/0x098000/0x09c000 (4096 f32 each),
+; SMOKE X/Y/Z/AGE/SEED 0x0a0000/0x0a0200/0x0a0400/0x0a0600/0x0a0800 (128 f32 each)
+; Every dynamic address is (index & MASK) << k plus a constant memarg offset. For in-range
+; inputs the masks never change the value; they exist so the verifier can bound every access.
+
+0000: 00 61 73 6d 01 00 00 00                               ; \0asm, version 1
+0008: 01 af 80 80 80 00                                     ; type section, padded size
+000e: 05                                                    ; 5 function types
+000f: 60 02 7d 7d 01 7d                                     ; T0: (f32, f32) -> (f32)                                  height
+0015: 60 08 7d 7d 7d 7d 7d 7d 7d 7d 01 7f                   ; T1: (f32 x 8) -> (i32)                                   stamp
+0021: 60 06 7f 7f 7d 7d 7d 7d 01 7f                         ; T2: (i32, i32, f32, f32, f32, f32) -> (i32)              settle
+002b: 60 04 7f 7f 7d 7d 01 7f                               ; T3: (i32, i32, f32, f32) -> (i32)                        pair
+0033: 60 07 7d 7d 7d 7d 7d 7d 7d 00                         ; T4: (f32 x 7) -> ()                                      flakes, smoke
+003d: 03 87 80 80 80 00                                     ; function section, padded size
+0043: 06 00 01 02 03 04 04                                  ; 6 functions: F0 -> T0, F1 -> T1, F2 -> T2, F3 -> T3, F4 -> T4, F5 -> T4
+004a: 05 84 80 80 80 00                                     ; memory section, padded size
+0050: 01 01 0c 0c                                           ; 1 memory: flags 0x01 (explicit max), min 12, max 12 pages (768 KiB)
+0054: 07 b5 80 80 80 00                                     ; export section, padded size
+005a: 06                                                    ; 6 exports
+005b: 06 6d 65 6d 6f 72 79 02 00                            ; "memory" -> memory 0
+0064: 06 68 65 69 67 68 74 00 00                            ; "height" -> func 0
+006d: 05 73 74 61 6d 70 00 01                               ; "stamp" -> func 1
+0075: 06 73 65 74 74 6c 65 00 02                            ; "settle" -> func 2
+007e: 06 66 6c 61 6b 65 73 00 04                            ; "flakes" -> func 4
+0087: 05 73 6d 6f 6b 65 00 05                               ; "smoke" -> func 5
+008f: 0a f3 99 80 80 00 06                                  ; code section, padded size, 6 bodies
+
+; === Func 0: height(gx, gz: f32) -> f32, bilinear ground + snow at grid coordinates ===
+0096: f1 81 80 80 00                                        ; body_size (padded)
+009b: 02 02 7f 06 7d                                        ; 2 local groups: 2 x i32 (2 idx, 3 p), 6 x f32 (4 fx, 5 fz, 6 h00, 7 h10, 8 h01, 9 h11)
+; -- gx = gx >= 0 ? min(gx, 254.999) : 0, so NaN and negatives read cell 0 --
+00a0: 20 00                                                 ; local.get 0 (gx)
+00a2: 43 be ff 7e 43                                        ; f32.const 254.999
+00a7: 96                                                    ; f32.min
+00a8: 43 00 00 00 00                                        ; f32.const 0
+00ad: 20 00                                                 ; local.get 0 (gx)
+00af: 43 00 00 00 00                                        ; f32.const 0
+00b4: 60                                                    ; f32.ge
+00b5: 1b                                                    ; select
+00b6: 21 00                                                 ; local.set 0 (gx)
+; -- gz = gz >= 0 ? min(gz, 254.999) : 0 --
+00b8: 20 01                                                 ; local.get 1 (gz)
+00ba: 43 be ff 7e 43                                        ; f32.const 254.999
+00bf: 96                                                    ; f32.min
+00c0: 43 00 00 00 00                                        ; f32.const 0
+00c5: 20 01                                                 ; local.get 1 (gz)
+00c7: 43 00 00 00 00                                        ; f32.const 0
+00cc: 60                                                    ; f32.ge
+00cd: 1b                                                    ; select
+00ce: 21 01                                                 ; local.set 1 (gz)
+; -- idx = (trunc gz << 8) + trunc gx, fx and fz are the fractions --
+00d0: 20 01                                                 ; local.get 1 (gz)
+00d2: fc 00                                                 ; i32.trunc_sat_f32_s
+00d4: 41 08                                                 ; i32.const 8
+00d6: 74                                                    ; i32.shl
+00d7: 20 00                                                 ; local.get 0 (gx)
+00d9: fc 00                                                 ; i32.trunc_sat_f32_s
+00db: 6a                                                    ; i32.add
+00dc: 21 02                                                 ; local.set 2 (idx)
+00de: 20 00                                                 ; local.get 0 (gx)
+00e0: 20 00                                                 ; local.get 0 (gx)
+00e2: 8e                                                    ; f32.floor
+00e3: 93                                                    ; f32.sub
+00e4: 21 04                                                 ; local.set 4 (fx)
+00e6: 20 01                                                 ; local.get 1 (gz)
+00e8: 20 01                                                 ; local.get 1 (gz)
+00ea: 8e                                                    ; f32.floor
+00eb: 93                                                    ; f32.sub
+00ec: 21 05                                                 ; local.set 5 (fz)
+; -- h00 = GROUND[idx] + SNOW[idx] --
+00ee: 20 02                                                 ; local.get 2 (idx)
+00f0: 41 ff ff 03                                           ; i32.const 0xffff
+00f4: 71                                                    ; i32.and
+00f5: 41 02                                                 ; i32.const 2
+00f7: 74                                                    ; i32.shl
+00f8: 22 03                                                 ; local.tee 3 (p)
+00fa: 2a 02 80 80 04                                        ; f32.load offset=0x10000 (GROUND)
+00ff: 20 03                                                 ; local.get 3 (p)
+0101: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+0106: 92                                                    ; f32.add
+0107: 21 06                                                 ; local.set 6 (h00)
+; -- h10 at idx + 1 --
+0109: 20 02                                                 ; local.get 2 (idx)
+010b: 41 01                                                 ; i32.const 1
+010d: 6a                                                    ; i32.add
+010e: 41 ff ff 03                                           ; i32.const 0xffff
+0112: 71                                                    ; i32.and
+0113: 41 02                                                 ; i32.const 2
+0115: 74                                                    ; i32.shl
+0116: 22 03                                                 ; local.tee 3 (p)
+0118: 2a 02 80 80 04                                        ; f32.load offset=0x10000 (GROUND)
+011d: 20 03                                                 ; local.get 3 (p)
+011f: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+0124: 92                                                    ; f32.add
+0125: 21 07                                                 ; local.set 7 (h10)
+; -- h01 at idx + 256 --
+0127: 20 02                                                 ; local.get 2 (idx)
+0129: 41 80 02                                              ; i32.const 256
+012c: 6a                                                    ; i32.add
+012d: 41 ff ff 03                                           ; i32.const 0xffff
+0131: 71                                                    ; i32.and
+0132: 41 02                                                 ; i32.const 2
+0134: 74                                                    ; i32.shl
+0135: 22 03                                                 ; local.tee 3 (p)
+0137: 2a 02 80 80 04                                        ; f32.load offset=0x10000 (GROUND)
+013c: 20 03                                                 ; local.get 3 (p)
+013e: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+0143: 92                                                    ; f32.add
+0144: 21 08                                                 ; local.set 8 (h01)
+; -- h11 at idx + 257 --
+0146: 20 02                                                 ; local.get 2 (idx)
+0148: 41 81 02                                              ; i32.const 257
+014b: 6a                                                    ; i32.add
+014c: 41 ff ff 03                                           ; i32.const 0xffff
+0150: 71                                                    ; i32.and
+0151: 41 02                                                 ; i32.const 2
+0153: 74                                                    ; i32.shl
+0154: 22 03                                                 ; local.tee 3 (p)
+0156: 2a 02 80 80 04                                        ; f32.load offset=0x10000 (GROUND)
+015b: 20 03                                                 ; local.get 3 (p)
+015d: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+0162: 92                                                    ; f32.add
+0163: 21 09                                                 ; local.set 9 (h11)
+; -- top = h00 + (h10 - h00) fx, bot = h01 + (h11 - h01) fx, return top + (bot - top) fz --
+0165: 20 06                                                 ; local.get 6 (h00)
+0167: 20 07                                                 ; local.get 7 (h10)
+0169: 20 06                                                 ; local.get 6 (h00)
+016b: 93                                                    ; f32.sub
+016c: 20 04                                                 ; local.get 4 (fx)
+016e: 94                                                    ; f32.mul
+016f: 92                                                    ; f32.add
+0170: 21 06                                                 ; local.set 6 (top)
+0172: 20 08                                                 ; local.get 8 (h01)
+0174: 20 09                                                 ; local.get 9 (h11)
+0176: 20 08                                                 ; local.get 8 (h01)
+0178: 93                                                    ; f32.sub
+0179: 20 04                                                 ; local.get 4 (fx)
+017b: 94                                                    ; f32.mul
+017c: 92                                                    ; f32.add
+017d: 21 08                                                 ; local.set 8 (bot)
+017f: 20 06                                                 ; local.get 6 (top)
+0181: 20 08                                                 ; local.get 8 (bot)
+0183: 20 06                                                 ; local.get 6 (top)
+0185: 93                                                    ; f32.sub
+0186: 20 05                                                 ; local.get 5 (fz)
+0188: 94                                                    ; f32.mul
+0189: 92                                                    ; f32.add
+018a: 0f                                                    ; return
+018b: 0b                                                    ; end
+
+; === Func 1: stamp(cx, cz, dx, dz, a, b, depth, rim: f32) -> i32 cells dented ===
+; The ellipse is centred at grid point (cx, cz), its long axis a cells along the unit vector (dx, dz),
+; its short axis b cells across. Inside r2 < 1 the snow drops by depth (full depth for r2 <= 2/3);
+; in the ring 1 <= r2 < 2 it rises by depth rim 4 (r2 - 1)(2 - r2). Only cells 1..254 change.
+; locals are 8 i, 9 j, 10 i0, 11 i1, 12 j1, 13 count, 14 p, 15 R, 16 px, 17 pz, 18 u, 19 v, 20 r2, 21 w
+018c: 90 84 80 80 00                                        ; body_size (padded)
+0191: 02 07 7f 07 7d                                        ; 2 local groups: 7 x i32 (locals 8..14), 7 x f32 (locals 15..21)
+; -- a = a >= 0.5 ? min(a, 24) : 0.5 --
+0196: 20 04                                                 ; local.get 4 (a)
+0198: 43 00 00 c0 41                                        ; f32.const 24
+019d: 96                                                    ; f32.min
+019e: 43 00 00 00 3f                                        ; f32.const 0.5
+01a3: 20 04                                                 ; local.get 4 (a)
+01a5: 43 00 00 00 3f                                        ; f32.const 0.5
+01aa: 60                                                    ; f32.ge
+01ab: 1b                                                    ; select
+01ac: 21 04                                                 ; local.set 4 (a)
+; -- b = b >= 0.5 ? min(b, 24) : 0.5 --
+01ae: 20 05                                                 ; local.get 5 (b)
+01b0: 43 00 00 c0 41                                        ; f32.const 24
+01b5: 96                                                    ; f32.min
+01b6: 43 00 00 00 3f                                        ; f32.const 0.5
+01bb: 20 05                                                 ; local.get 5 (b)
+01bd: 43 00 00 00 3f                                        ; f32.const 0.5
+01c2: 60                                                    ; f32.ge
+01c3: 1b                                                    ; select
+01c4: 21 05                                                 ; local.set 5 (b)
+; -- depth = depth >= 0 ? min(depth, 2) : 0 --
+01c6: 20 06                                                 ; local.get 6 (depth)
+01c8: 43 00 00 00 40                                        ; f32.const 2
+01cd: 96                                                    ; f32.min
+01ce: 43 00 00 00 00                                        ; f32.const 0
+01d3: 20 06                                                 ; local.get 6 (depth)
+01d5: 43 00 00 00 00                                        ; f32.const 0
+01da: 60                                                    ; f32.ge
+01db: 1b                                                    ; select
+01dc: 21 06                                                 ; local.set 6 (depth)
+; -- rim = rim >= 0 ? min(rim, 1) : 0 --
+01de: 20 07                                                 ; local.get 7 (rim)
+01e0: 43 00 00 80 3f                                        ; f32.const 1
+01e5: 96                                                    ; f32.min
+01e6: 43 00 00 00 00                                        ; f32.const 0
+01eb: 20 07                                                 ; local.get 7 (rim)
+01ed: 43 00 00 00 00                                        ; f32.const 0
+01f2: 60                                                    ; f32.ge
+01f3: 1b                                                    ; select
+01f4: 21 07                                                 ; local.set 7 (rim)
+; -- R = 1.5 max(a, b) covers the ring --
+01f6: 20 04                                                 ; local.get 4 (a)
+01f8: 20 05                                                 ; local.get 5 (b)
+01fa: 97                                                    ; f32.max
+01fb: 43 00 00 c0 3f                                        ; f32.const 1.5
+0200: 94                                                    ; f32.mul
+0201: 21 0f                                                 ; local.set 15 (R)
+; -- i0 = clamp(trunc_sat(cx - R), 1, 254) --
+0203: 20 00                                                 ; local.get 0 (cx)
+0205: 20 0f                                                 ; local.get 15 (R)
+0207: 93                                                    ; f32.sub
+0208: fc 00                                                 ; i32.trunc_sat_f32_s
+020a: 21 0a                                                 ; local.set 10 (i0)
+020c: 20 0a                                                 ; local.get 10 (i0)
+020e: 41 01                                                 ; i32.const 1
+0210: 20 0a                                                 ; local.get 10 (i0)
+0212: 41 01                                                 ; i32.const 1
+0214: 4a                                                    ; i32.gt_s
+0215: 1b                                                    ; select
+0216: 22 0a                                                 ; local.tee 10 (i0 = max(i0, 1))
+0218: 41 fe 01                                              ; i32.const 254
+021b: 20 0a                                                 ; local.get 10 (i0)
+021d: 41 fe 01                                              ; i32.const 254
+0220: 48                                                    ; i32.lt_s
+0221: 1b                                                    ; select
+0222: 21 0a                                                 ; local.set 10 (i0 = min(i0, 254))
+; -- i1 = clamp(trunc_sat(cx + R + 1), 1, 254) + 1, one past the last column --
+0224: 20 00                                                 ; local.get 0 (cx)
+0226: 20 0f                                                 ; local.get 15 (R)
+0228: 92                                                    ; f32.add
+0229: 43 00 00 80 3f                                        ; f32.const 1
+022e: 92                                                    ; f32.add
+022f: fc 00                                                 ; i32.trunc_sat_f32_s
+0231: 21 0b                                                 ; local.set 11 (i1)
+0233: 20 0b                                                 ; local.get 11 (i1)
+0235: 41 01                                                 ; i32.const 1
+0237: 20 0b                                                 ; local.get 11 (i1)
+0239: 41 01                                                 ; i32.const 1
+023b: 4a                                                    ; i32.gt_s
+023c: 1b                                                    ; select
+023d: 22 0b                                                 ; local.tee 11 (i1 = max(i1, 1))
+023f: 41 fe 01                                              ; i32.const 254
+0242: 20 0b                                                 ; local.get 11 (i1)
+0244: 41 fe 01                                              ; i32.const 254
+0247: 48                                                    ; i32.lt_s
+0248: 1b                                                    ; select
+0249: 41 01                                                 ; i32.const 1
+024b: 6a                                                    ; i32.add
+024c: 21 0b                                                 ; local.set 11 (i1 = min(i1, 254) + 1, exclusive end)
+; -- j = clamp(trunc_sat(cz - R), 1, 254) --
+024e: 20 01                                                 ; local.get 1 (cz)
+0250: 20 0f                                                 ; local.get 15 (R)
+0252: 93                                                    ; f32.sub
+0253: fc 00                                                 ; i32.trunc_sat_f32_s
+0255: 21 09                                                 ; local.set 9 (j)
+0257: 20 09                                                 ; local.get 9 (j)
+0259: 41 01                                                 ; i32.const 1
+025b: 20 09                                                 ; local.get 9 (j)
+025d: 41 01                                                 ; i32.const 1
+025f: 4a                                                    ; i32.gt_s
+0260: 1b                                                    ; select
+0261: 22 09                                                 ; local.tee 9 (j = max(j, 1))
+0263: 41 fe 01                                              ; i32.const 254
+0266: 20 09                                                 ; local.get 9 (j)
+0268: 41 fe 01                                              ; i32.const 254
+026b: 48                                                    ; i32.lt_s
+026c: 1b                                                    ; select
+026d: 21 09                                                 ; local.set 9 (j = min(j, 254))
+; -- j1 = clamp(trunc_sat(cz + R + 1), 1, 254) + 1, one past the last row --
+026f: 20 01                                                 ; local.get 1 (cz)
+0271: 20 0f                                                 ; local.get 15 (R)
+0273: 92                                                    ; f32.add
+0274: 43 00 00 80 3f                                        ; f32.const 1
+0279: 92                                                    ; f32.add
+027a: fc 00                                                 ; i32.trunc_sat_f32_s
+027c: 21 0c                                                 ; local.set 12 (j1)
+027e: 20 0c                                                 ; local.get 12 (j1)
+0280: 41 01                                                 ; i32.const 1
+0282: 20 0c                                                 ; local.get 12 (j1)
+0284: 41 01                                                 ; i32.const 1
+0286: 4a                                                    ; i32.gt_s
+0287: 1b                                                    ; select
+0288: 22 0c                                                 ; local.tee 12 (j1 = max(j1, 1))
+028a: 41 fe 01                                              ; i32.const 254
+028d: 20 0c                                                 ; local.get 12 (j1)
+028f: 41 fe 01                                              ; i32.const 254
+0292: 48                                                    ; i32.lt_s
+0293: 1b                                                    ; select
+0294: 41 01                                                 ; i32.const 1
+0296: 6a                                                    ; i32.add
+0297: 21 0c                                                 ; local.set 12 (j1 = min(j1, 254) + 1, exclusive end)
+; -- count = 0; an empty box returns before touching memory --
+0299: 41 00                                                 ; i32.const 0
+029b: 21 0d                                                 ; local.set 13 (count)
+029d: 02 40                                                 ; block $done
+029f: 20 09                                                 ; local.get 9 (j)
+02a1: 20 0c                                                 ; local.get 12 (j1)
+02a3: 4f                                                    ; i32.ge_u
+02a4: 0d 00                                                 ; br_if $done
+02a6: 20 0a                                                 ; local.get 10 (i0)
+02a8: 20 0b                                                 ; local.get 11 (i1)
+02aa: 4f                                                    ; i32.ge_u
+02ab: 0d 00                                                 ; br_if $done
+02ad: 03 40                                                 ; loop $row
+02af: 20 0a                                                 ; local.get 10 (i0)
+02b1: 21 08                                                 ; local.set 8 (i = i0)
+02b3: 03 40                                                 ; loop $col
+; -- (u, v) = cell offset in ellipse axes, r2 = u u + v v --
+02b5: 20 08                                                 ; local.get 8 (i)
+02b7: b2                                                    ; f32.convert_i32_s
+02b8: 20 00                                                 ; local.get 0 (cx)
+02ba: 93                                                    ; f32.sub
+02bb: 21 10                                                 ; local.set 16 (px)
+02bd: 20 09                                                 ; local.get 9 (j)
+02bf: b2                                                    ; f32.convert_i32_s
+02c0: 20 01                                                 ; local.get 1 (cz)
+02c2: 93                                                    ; f32.sub
+02c3: 21 11                                                 ; local.set 17 (pz)
+02c5: 20 10                                                 ; local.get 16 (px)
+02c7: 20 02                                                 ; local.get 2 (dx)
+02c9: 94                                                    ; f32.mul
+02ca: 20 11                                                 ; local.get 17 (pz)
+02cc: 20 03                                                 ; local.get 3 (dz)
+02ce: 94                                                    ; f32.mul
+02cf: 92                                                    ; f32.add
+02d0: 20 04                                                 ; local.get 4 (a)
+02d2: 95                                                    ; f32.div
+02d3: 21 12                                                 ; local.set 18 (u)
+02d5: 20 11                                                 ; local.get 17 (pz)
+02d7: 20 02                                                 ; local.get 2 (dx)
+02d9: 94                                                    ; f32.mul
+02da: 20 10                                                 ; local.get 16 (px)
+02dc: 20 03                                                 ; local.get 3 (dz)
+02de: 94                                                    ; f32.mul
+02df: 93                                                    ; f32.sub
+02e0: 20 05                                                 ; local.get 5 (b)
+02e2: 95                                                    ; f32.div
+02e3: 21 13                                                 ; local.set 19 (v)
+02e5: 20 12                                                 ; local.get 18 (u)
+02e7: 20 12                                                 ; local.get 18 (u)
+02e9: 94                                                    ; f32.mul
+02ea: 20 13                                                 ; local.get 19 (v)
+02ec: 20 13                                                 ; local.get 19 (v)
+02ee: 94                                                    ; f32.mul
+02ef: 92                                                    ; f32.add
+02f0: 21 14                                                 ; local.set 20 (r2)
+; -- p = (((j << 8) + i) & 0xffff) << 2 --
+02f2: 20 09                                                 ; local.get 9 (j)
+02f4: 41 08                                                 ; i32.const 8
+02f6: 74                                                    ; i32.shl
+02f7: 20 08                                                 ; local.get 8 (i)
+02f9: 6a                                                    ; i32.add
+02fa: 41 ff ff 03                                           ; i32.const 0xffff
+02fe: 71                                                    ; i32.and
+02ff: 41 02                                                 ; i32.const 2
+0301: 74                                                    ; i32.shl
+0302: 21 0e                                                 ; local.set 14 (p)
+0304: 20 14                                                 ; local.get 20 (r2)
+0306: 43 00 00 80 3f                                        ; f32.const 1
+030b: 5d                                                    ; f32.lt
+030c: 04 40                                                 ; if $dent
+; -- dent: w = min(3 (1 - r2), 1), SNOW[p] = max(SNOW[p] - depth w, 0) --
+030e: 43 00 00 80 3f                                        ; f32.const 1
+0313: 20 14                                                 ; local.get 20 (r2)
+0315: 93                                                    ; f32.sub
+0316: 43 00 00 40 40                                        ; f32.const 3
+031b: 94                                                    ; f32.mul
+031c: 43 00 00 80 3f                                        ; f32.const 1
+0321: 96                                                    ; f32.min
+0322: 21 15                                                 ; local.set 21 (w)
+0324: 20 0e                                                 ; local.get 14 (p)
+0326: 20 0e                                                 ; local.get 14 (p)
+0328: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+032d: 20 06                                                 ; local.get 6 (depth)
+032f: 20 15                                                 ; local.get 21 (w)
+0331: 94                                                    ; f32.mul
+0332: 93                                                    ; f32.sub
+0333: 43 00 00 00 00                                        ; f32.const 0
+0338: 97                                                    ; f32.max
+0339: 38 02 80 80 14                                        ; f32.store offset=0x50000 (SNOW)
+033e: 20 0d                                                 ; local.get 13 (count)
+0340: 41 01                                                 ; i32.const 1
+0342: 6a                                                    ; i32.add
+0343: 21 0d                                                 ; local.set 13 (count += 1)
+0345: 05                                                    ; else
+0346: 20 14                                                 ; local.get 20 (r2)
+0348: 43 00 00 00 40                                        ; f32.const 2
+034d: 5d                                                    ; f32.lt
+034e: 04 40                                                 ; if $rim
+; -- rim: w = 4 (r2 - 1)(2 - r2), SNOW[p] += depth rim w --
+0350: 20 14                                                 ; local.get 20 (r2)
+0352: 43 00 00 80 3f                                        ; f32.const 1
+0357: 93                                                    ; f32.sub
+0358: 43 00 00 00 40                                        ; f32.const 2
+035d: 20 14                                                 ; local.get 20 (r2)
+035f: 93                                                    ; f32.sub
+0360: 94                                                    ; f32.mul
+0361: 43 00 00 80 40                                        ; f32.const 4
+0366: 94                                                    ; f32.mul
+0367: 21 15                                                 ; local.set 21 (w)
+0369: 20 0e                                                 ; local.get 14 (p)
+036b: 20 0e                                                 ; local.get 14 (p)
+036d: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+0372: 20 06                                                 ; local.get 6 (depth)
+0374: 20 07                                                 ; local.get 7 (rim)
+0376: 94                                                    ; f32.mul
+0377: 20 15                                                 ; local.get 21 (w)
+0379: 94                                                    ; f32.mul
+037a: 92                                                    ; f32.add
+037b: 38 02 80 80 14                                        ; f32.store offset=0x50000 (SNOW)
+0380: 0b                                                    ; end
+0381: 0b                                                    ; end
+; -- i += 1 while i <u i1, then j += 1 while j <u j1 (unsigned guards with step 1 cannot wrap) --
+0382: 20 08                                                 ; local.get 8 (i)
+0384: 41 01                                                 ; i32.const 1
+0386: 6a                                                    ; i32.add
+0387: 22 08                                                 ; local.tee 8 (i += 1)
+0389: 20 0b                                                 ; local.get 11 (i1)
+038b: 49                                                    ; i32.lt_u
+038c: 0d 00                                                 ; br_if $col
+038e: 0b                                                    ; end
+038f: 20 09                                                 ; local.get 9 (j)
+0391: 41 01                                                 ; i32.const 1
+0393: 6a                                                    ; i32.add
+0394: 22 09                                                 ; local.tee 9 (j += 1)
+0396: 20 0c                                                 ; local.get 12 (j1)
+0398: 49                                                    ; i32.lt_u
+0399: 0d 00                                                 ; br_if $row
+039b: 0b                                                    ; end
+039c: 0b                                                    ; end
+039d: 20 0d                                                 ; local.get 13 (count)
+039f: 0f                                                    ; return
+03a0: 0b                                                    ; end
+
+; === Func 2: settle(j0, rows: i32, k, talus, fall, cap: f32) -> i32 transfers ===
+; One pass over rows j0 .. j0 + rows - 1 (clamped to 1..253) and columns 1..253. Each cell is compared with
+; its +x and +z neighbour; where the surfaces differ by more than talus, pair moves snow downhill.
+; Then a cell below cap refills by (cap - snow) fall. Rows 0, 254 and 255 and columns 0, 254, 255 are never
+; refilled, and rows and columns 0 and 255 never change at all.
+; locals are 6 i, 7 j, 8 j1, 9 idx, 10 count, 11 p, 12 h, 13 d
+03a1: c4 83 80 80 00                                        ; body_size (padded)
+03a6: 02 06 7f 02 7d                                        ; 2 local groups: 6 x i32 (locals 6..11), 2 x f32 (locals 12, 13)
+; -- k = k >= 0 ? min(k, 0.5) : 0 --
+03ab: 20 02                                                 ; local.get 2 (k)
+03ad: 43 00 00 00 3f                                        ; f32.const 0.5
+03b2: 96                                                    ; f32.min
+03b3: 43 00 00 00 00                                        ; f32.const 0
+03b8: 20 02                                                 ; local.get 2 (k)
+03ba: 43 00 00 00 00                                        ; f32.const 0
+03bf: 60                                                    ; f32.ge
+03c0: 1b                                                    ; select
+03c1: 21 02                                                 ; local.set 2 (k)
+; -- talus = talus >= 0 ? min(talus, 4) : 0 --
+03c3: 20 03                                                 ; local.get 3 (talus)
+03c5: 43 00 00 80 40                                        ; f32.const 4
+03ca: 96                                                    ; f32.min
+03cb: 43 00 00 00 00                                        ; f32.const 0
+03d0: 20 03                                                 ; local.get 3 (talus)
+03d2: 43 00 00 00 00                                        ; f32.const 0
+03d7: 60                                                    ; f32.ge
+03d8: 1b                                                    ; select
+03d9: 21 03                                                 ; local.set 3 (talus)
+; -- fall = fall >= 0 ? min(fall, 1) : 0 --
+03db: 20 04                                                 ; local.get 4 (fall)
+03dd: 43 00 00 80 3f                                        ; f32.const 1
+03e2: 96                                                    ; f32.min
+03e3: 43 00 00 00 00                                        ; f32.const 0
+03e8: 20 04                                                 ; local.get 4 (fall)
+03ea: 43 00 00 00 00                                        ; f32.const 0
+03ef: 60                                                    ; f32.ge
+03f0: 1b                                                    ; select
+03f1: 21 04                                                 ; local.set 4 (fall)
+; -- cap = cap >= 0 ? min(cap, 4) : 0 --
+03f3: 20 05                                                 ; local.get 5 (cap)
+03f5: 43 00 00 80 40                                        ; f32.const 4
+03fa: 96                                                    ; f32.min
+03fb: 43 00 00 00 00                                        ; f32.const 0
+0400: 20 05                                                 ; local.get 5 (cap)
+0402: 43 00 00 00 00                                        ; f32.const 0
+0407: 60                                                    ; f32.ge
+0408: 1b                                                    ; select
+0409: 21 05                                                 ; local.set 5 (cap)
+; -- rows = rows <u 253 ? rows : 253 --
+040b: 20 01                                                 ; local.get 1 (rows)
+040d: 41 fd 01                                              ; i32.const 253
+0410: 20 01                                                 ; local.get 1 (rows)
+0412: 41 fd 01                                              ; i32.const 253
+0415: 49                                                    ; i32.lt_u
+0416: 1b                                                    ; select
+0417: 21 01                                                 ; local.set 1 (rows)
+; -- j = clamp(j0, 1, 253) --
+0419: 20 00                                                 ; local.get 0 (j0)
+041b: 41 01                                                 ; i32.const 1
+041d: 20 00                                                 ; local.get 0 (j0)
+041f: 41 01                                                 ; i32.const 1
+0421: 4a                                                    ; i32.gt_s
+0422: 1b                                                    ; select
+0423: 22 07                                                 ; local.tee 7 (j = max(j0, 1))
+0425: 41 fd 01                                              ; i32.const 253
+0428: 20 07                                                 ; local.get 7 (j)
+042a: 41 fd 01                                              ; i32.const 253
+042d: 48                                                    ; i32.lt_s
+042e: 1b                                                    ; select
+042f: 21 07                                                 ; local.set 7 (j = min(j, 253))
+; -- j1 = min(j + rows, 254), one past the last row --
+0431: 20 07                                                 ; local.get 7 (j)
+0433: 20 01                                                 ; local.get 1 (rows)
+0435: 6a                                                    ; i32.add
+0436: 22 08                                                 ; local.tee 8 (j1)
+0438: 41 fe 01                                              ; i32.const 254
+043b: 20 08                                                 ; local.get 8 (j1)
+043d: 41 fe 01                                              ; i32.const 254
+0440: 48                                                    ; i32.lt_s
+0441: 1b                                                    ; select
+0442: 21 08                                                 ; local.set 8 (j1 = min(j + rows, 254))
+0444: 41 00                                                 ; i32.const 0
+0446: 21 0a                                                 ; local.set 10 (count)
+0448: 02 40                                                 ; block $done
+044a: 20 07                                                 ; local.get 7 (j)
+044c: 20 08                                                 ; local.get 8 (j1)
+044e: 4f                                                    ; i32.ge_u
+044f: 0d 00                                                 ; br_if $done
+0451: 03 40                                                 ; loop $row
+0453: 41 01                                                 ; i32.const 1
+0455: 21 06                                                 ; local.set 6 (i = 1)
+0457: 03 40                                                 ; loop $col
+; -- idx = (j << 8) + i, h = GROUND[idx] + SNOW[idx] --
+0459: 20 07                                                 ; local.get 7 (j)
+045b: 41 08                                                 ; i32.const 8
+045d: 74                                                    ; i32.shl
+045e: 20 06                                                 ; local.get 6 (i)
+0460: 6a                                                    ; i32.add
+0461: 21 09                                                 ; local.set 9 (idx)
+0463: 20 09                                                 ; local.get 9 (idx)
+0465: 41 ff ff 03                                           ; i32.const 0xffff
+0469: 71                                                    ; i32.and
+046a: 41 02                                                 ; i32.const 2
+046c: 74                                                    ; i32.shl
+046d: 22 0b                                                 ; local.tee 11 (p)
+046f: 2a 02 80 80 04                                        ; f32.load offset=0x10000 (GROUND)
+0474: 20 0b                                                 ; local.get 11 (p)
+0476: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+047b: 92                                                    ; f32.add
+047c: 21 0c                                                 ; local.set 12 (h)
+; -- east: d = h - surface[idx + 1]; past talus, pair moves snow --
+047e: 20 0c                                                 ; local.get 12 (h)
+0480: 20 09                                                 ; local.get 9 (idx)
+0482: 41 01                                                 ; i32.const 1
+0484: 6a                                                    ; i32.add
+0485: 41 ff ff 03                                           ; i32.const 0xffff
+0489: 71                                                    ; i32.and
+048a: 41 02                                                 ; i32.const 2
+048c: 74                                                    ; i32.shl
+048d: 22 0b                                                 ; local.tee 11 (p)
+048f: 2a 02 80 80 04                                        ; f32.load offset=0x10000 (GROUND)
+0494: 20 0b                                                 ; local.get 11 (p)
+0496: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+049b: 92                                                    ; f32.add
+049c: 93                                                    ; f32.sub
+049d: 21 0d                                                 ; local.set 13 (d)
+049f: 20 0d                                                 ; local.get 13 (d)
+04a1: 8b                                                    ; f32.abs
+04a2: 20 03                                                 ; local.get 3 (talus)
+04a4: 5e                                                    ; f32.gt
+04a5: 04 40                                                 ; if $east
+04a7: 20 09                                                 ; local.get 9 (idx)
+04a9: 41 02                                                 ; i32.const 2
+04ab: 74                                                    ; i32.shl
+04ac: 20 09                                                 ; local.get 9 (idx)
+04ae: 41 01                                                 ; i32.const 1
+04b0: 6a                                                    ; i32.add
+04b1: 41 02                                                 ; i32.const 2
+04b3: 74                                                    ; i32.shl
+04b4: 20 02                                                 ; local.get 2 (k)
+04b6: 20 03                                                 ; local.get 3 (talus)
+04b8: 10 03                                                 ; call 3 (pair)
+04ba: 20 0a                                                 ; local.get 10 (count)
+04bc: 6a                                                    ; i32.add
+04bd: 21 0a                                                 ; local.set 10 (count += moved)
+04bf: 20 09                                                 ; local.get 9 (idx)
+04c1: 41 ff ff 03                                           ; i32.const 0xffff
+04c5: 71                                                    ; i32.and
+04c6: 41 02                                                 ; i32.const 2
+04c8: 74                                                    ; i32.shl
+04c9: 22 0b                                                 ; local.tee 11 (p)
+04cb: 2a 02 80 80 04                                        ; f32.load offset=0x10000 (GROUND)
+04d0: 20 0b                                                 ; local.get 11 (p)
+04d2: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+04d7: 92                                                    ; f32.add
+04d8: 21 0c                                                 ; local.set 12 (h, after the move)
+04da: 0b                                                    ; end
+; -- south: d = h - surface[idx + 256]; past talus, pair moves snow --
+04db: 20 0c                                                 ; local.get 12 (h)
+04dd: 20 09                                                 ; local.get 9 (idx)
+04df: 41 80 02                                              ; i32.const 256
+04e2: 6a                                                    ; i32.add
+04e3: 41 ff ff 03                                           ; i32.const 0xffff
+04e7: 71                                                    ; i32.and
+04e8: 41 02                                                 ; i32.const 2
+04ea: 74                                                    ; i32.shl
+04eb: 22 0b                                                 ; local.tee 11 (p)
+04ed: 2a 02 80 80 04                                        ; f32.load offset=0x10000 (GROUND)
+04f2: 20 0b                                                 ; local.get 11 (p)
+04f4: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+04f9: 92                                                    ; f32.add
+04fa: 93                                                    ; f32.sub
+04fb: 21 0d                                                 ; local.set 13 (d)
+04fd: 20 0d                                                 ; local.get 13 (d)
+04ff: 8b                                                    ; f32.abs
+0500: 20 03                                                 ; local.get 3 (talus)
+0502: 5e                                                    ; f32.gt
+0503: 04 40                                                 ; if $south
+0505: 20 09                                                 ; local.get 9 (idx)
+0507: 41 02                                                 ; i32.const 2
+0509: 74                                                    ; i32.shl
+050a: 20 09                                                 ; local.get 9 (idx)
+050c: 41 80 02                                              ; i32.const 256
+050f: 6a                                                    ; i32.add
+0510: 41 02                                                 ; i32.const 2
+0512: 74                                                    ; i32.shl
+0513: 20 02                                                 ; local.get 2 (k)
+0515: 20 03                                                 ; local.get 3 (talus)
+0517: 10 03                                                 ; call 3 (pair)
+0519: 20 0a                                                 ; local.get 10 (count)
+051b: 6a                                                    ; i32.add
+051c: 21 0a                                                 ; local.set 10 (count += moved)
+051e: 0b                                                    ; end
+; -- refill: s = SNOW[idx]; if s < cap then SNOW[idx] = s + (cap - s) fall --
+051f: 20 09                                                 ; local.get 9 (idx)
+0521: 41 ff ff 03                                           ; i32.const 0xffff
+0525: 71                                                    ; i32.and
+0526: 41 02                                                 ; i32.const 2
+0528: 74                                                    ; i32.shl
+0529: 22 0b                                                 ; local.tee 11 (p)
+052b: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+0530: 22 0d                                                 ; local.tee 13 (s)
+0532: 20 05                                                 ; local.get 5 (cap)
+0534: 5d                                                    ; f32.lt
+0535: 04 40                                                 ; if $refill
+0537: 20 0b                                                 ; local.get 11 (p)
+0539: 20 0d                                                 ; local.get 13 (s)
+053b: 20 05                                                 ; local.get 5 (cap)
+053d: 20 0d                                                 ; local.get 13 (s)
+053f: 93                                                    ; f32.sub
+0540: 20 04                                                 ; local.get 4 (fall)
+0542: 94                                                    ; f32.mul
+0543: 92                                                    ; f32.add
+0544: 38 02 80 80 14                                        ; f32.store offset=0x50000 (SNOW)
+0549: 0b                                                    ; end
+; -- i += 1 while i <u 254, then j += 1 while j <u j1 --
+054a: 20 06                                                 ; local.get 6 (i)
+054c: 41 01                                                 ; i32.const 1
+054e: 6a                                                    ; i32.add
+054f: 22 06                                                 ; local.tee 6 (i += 1)
+0551: 41 fe 01                                              ; i32.const 254
+0554: 49                                                    ; i32.lt_u
+0555: 0d 00                                                 ; br_if $col
+0557: 0b                                                    ; end
+0558: 20 07                                                 ; local.get 7 (j)
+055a: 41 01                                                 ; i32.const 1
+055c: 6a                                                    ; i32.add
+055d: 22 07                                                 ; local.tee 7 (j += 1)
+055f: 20 08                                                 ; local.get 8 (j1)
+0561: 49                                                    ; i32.lt_u
+0562: 0d 00                                                 ; br_if $row
+0564: 0b                                                    ; end
+0565: 0b                                                    ; end
+0566: 20 0a                                                 ; local.get 10 (count)
+0568: 0f                                                    ; return
+0569: 0b                                                    ; end
+
+; === Func 3: pair(p, q: i32, k, talus: f32) -> i32 moved, internal to settle ===
+; p and q are byte offsets of two neighbouring cells. When their surfaces differ by more than talus,
+; (|d| - talus) k of snow moves from the higher cell to the lower one, never more than the higher cell holds.
+; locals are 4 t, 5 d, 6 m, 7 sf
+056a: 96 81 80 80 00                                        ; body_size (padded)
+056f: 02 01 7f 03 7d                                        ; 2 local groups: 1 x i32 (local 4), 3 x f32 (locals 5..7)
+0574: 20 00                                                 ; local.get 0 (p)
+0576: 41 fc ff 0f                                           ; i32.const 0x3fffc
+057a: 71                                                    ; i32.and
+057b: 21 00                                                 ; local.set 0 (p)
+057d: 20 01                                                 ; local.get 1 (q)
+057f: 41 fc ff 0f                                           ; i32.const 0x3fffc
+0583: 71                                                    ; i32.and
+0584: 21 01                                                 ; local.set 1 (q)
+; -- d = (GROUND[p] + SNOW[p]) - (GROUND[q] + SNOW[q]) --
+0586: 20 00                                                 ; local.get 0 (p)
+0588: 2a 02 80 80 04                                        ; f32.load offset=0x10000 (GROUND)
+058d: 20 00                                                 ; local.get 0 (p)
+058f: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+0594: 92                                                    ; f32.add
+0595: 20 01                                                 ; local.get 1 (q)
+0597: 2a 02 80 80 04                                        ; f32.load offset=0x10000 (GROUND)
+059c: 20 01                                                 ; local.get 1 (q)
+059e: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+05a3: 92                                                    ; f32.add
+05a4: 93                                                    ; f32.sub
+05a5: 21 05                                                 ; local.set 5 (d)
+; -- m = (|d| - talus) k; nothing moves unless m > 0 --
+05a7: 20 05                                                 ; local.get 5 (d)
+05a9: 8b                                                    ; f32.abs
+05aa: 20 03                                                 ; local.get 3 (talus)
+05ac: 93                                                    ; f32.sub
+05ad: 20 02                                                 ; local.get 2 (k)
+05af: 94                                                    ; f32.mul
+05b0: 22 06                                                 ; local.tee 6 (m)
+05b2: 43 00 00 00 00                                        ; f32.const 0
+05b7: 5e                                                    ; f32.gt
+05b8: 45                                                    ; i32.eqz
+05b9: 04 40                                                 ; if
+05bb: 41 00                                                 ; i32.const 0
+05bd: 0f                                                    ; return
+05be: 0b                                                    ; end
+; -- if d < 0, swap so that p is the higher cell --
+05bf: 20 05                                                 ; local.get 5 (d)
+05c1: 43 00 00 00 00                                        ; f32.const 0
+05c6: 5d                                                    ; f32.lt
+05c7: 04 40                                                 ; if
+05c9: 20 00                                                 ; local.get 0 (p)
+05cb: 21 04                                                 ; local.set 4 (t = p)
+05cd: 20 01                                                 ; local.get 1 (q)
+05cf: 21 00                                                 ; local.set 0 (p = q)
+05d1: 20 04                                                 ; local.get 4 (t)
+05d3: 21 01                                                 ; local.set 1 (q = t)
+05d5: 0b                                                    ; end
+; -- m = min(SNOW[p], m); SNOW[p] -= m; SNOW[q] += m --
+05d6: 20 00                                                 ; local.get 0 (p)
+05d8: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+05dd: 22 07                                                 ; local.tee 7 (sf)
+05df: 20 06                                                 ; local.get 6 (m)
+05e1: 96                                                    ; f32.min
+05e2: 21 06                                                 ; local.set 6 (m)
+05e4: 20 00                                                 ; local.get 0 (p)
+05e6: 20 07                                                 ; local.get 7 (sf)
+05e8: 20 06                                                 ; local.get 6 (m)
+05ea: 93                                                    ; f32.sub
+05eb: 38 02 80 80 14                                        ; f32.store offset=0x50000 (SNOW)
+05f0: 20 01                                                 ; local.get 1 (q)
+05f2: 20 01                                                 ; local.get 1 (q)
+05f4: 2a 02 80 80 14                                        ; f32.load offset=0x50000 (SNOW)
+05f9: 20 06                                                 ; local.get 6 (m)
+05fb: 92                                                    ; f32.add
+05fc: 38 02 80 80 14                                        ; f32.store offset=0x50000 (SNOW)
+0601: 41 01                                                 ; i32.const 1
+0603: 0f                                                    ; return
+0604: 0b                                                    ; end
+
+; === Func 4: flakes(dt, t, wx, wz, cx, cy, cz: f32), four snowflakes per step in f32x4 lanes ===
+; Each flake has a seed p in [0, 1). sp = fract(7.3 p) sets its fall speed 0.55 + 0.65 sp and how much
+; wind it catches, 0.6 + 0.4 sp. Two smooth waves o1, o2 = osc(phase) make it flutter, where
+; osc(x) = 1 - 2 u u (3 - 2 u) with u = 2 |fract(x) - 0.5|. Positions wrap into a 22 m square box
+; around (cx, cz) and a 13 m tall one centred 1.5 m above cy, so the camera is always inside the snowfall.
+; locals are 7 n; v128 8 p, 9 o1, 10 o2, 11 tmp, 12 x, 13 y, 14 z, 15 sp, 16 dt, 17 t, 18 wx, 19 wz, 20 cx, 21 cy, 22 cz
+0605: 84 8a 80 80 00                                        ; body_size (padded)
+060a: 02 01 7f 0f 7b                                        ; 2 local groups: 1 x i32 (local 7), 15 x v128 (locals 8..22)
+; -- dt = dt >= 0 ? min(dt, 0.1) : 0 --
+060f: 20 00                                                 ; local.get 0 (dt)
+0611: 43 cd cc cc 3d                                        ; f32.const 0.1
+0616: 96                                                    ; f32.min
+0617: 43 00 00 00 00                                        ; f32.const 0
+061c: 20 00                                                 ; local.get 0 (dt)
+061e: 43 00 00 00 00                                        ; f32.const 0
+0623: 60                                                    ; f32.ge
+0624: 1b                                                    ; select
+0625: fd 13                                                 ; f32x4.splat
+0627: 21 10                                                 ; local.set 16 (vdt)
+; -- t = t >= 0 ? min(t, 10000) : 0 --
+0629: 20 01                                                 ; local.get 1 (t)
+062b: 43 00 40 1c 46                                        ; f32.const 10000
+0630: 96                                                    ; f32.min
+0631: 43 00 00 00 00                                        ; f32.const 0
+0636: 20 01                                                 ; local.get 1 (t)
+0638: 43 00 00 00 00                                        ; f32.const 0
+063d: 60                                                    ; f32.ge
+063e: 1b                                                    ; select
+063f: fd 13                                                 ; f32x4.splat
+0641: 21 11                                                 ; local.set 17 (vt)
+; -- wx = wx >= -20 ? min(wx, 20) : 0 --
+0643: 20 02                                                 ; local.get 2 (wx)
+0645: 43 00 00 a0 41                                        ; f32.const 20
+064a: 96                                                    ; f32.min
+064b: 43 00 00 00 00                                        ; f32.const 0
+0650: 20 02                                                 ; local.get 2 (wx)
+0652: 43 00 00 a0 c1                                        ; f32.const -20
+0657: 60                                                    ; f32.ge
+0658: 1b                                                    ; select
+0659: fd 13                                                 ; f32x4.splat
+065b: 21 12                                                 ; local.set 18 (vwx)
+; -- wz = wz >= -20 ? min(wz, 20) : 0 --
+065d: 20 03                                                 ; local.get 3 (wz)
+065f: 43 00 00 a0 41                                        ; f32.const 20
+0664: 96                                                    ; f32.min
+0665: 43 00 00 00 00                                        ; f32.const 0
+066a: 20 03                                                 ; local.get 3 (wz)
+066c: 43 00 00 a0 c1                                        ; f32.const -20
+0671: 60                                                    ; f32.ge
+0672: 1b                                                    ; select
+0673: fd 13                                                 ; f32x4.splat
+0675: 21 13                                                 ; local.set 19 (vwz)
+; -- cx = cx >= -10000 ? min(cx, 10000) : 0 --
+0677: 20 04                                                 ; local.get 4 (cx)
+0679: 43 00 40 1c 46                                        ; f32.const 10000
+067e: 96                                                    ; f32.min
+067f: 43 00 00 00 00                                        ; f32.const 0
+0684: 20 04                                                 ; local.get 4 (cx)
+0686: 43 00 40 1c c6                                        ; f32.const -10000
+068b: 60                                                    ; f32.ge
+068c: 1b                                                    ; select
+068d: fd 13                                                 ; f32x4.splat
+068f: 21 14                                                 ; local.set 20 (vcx)
+; -- cy = (cy >= -10000 ? min(cy, 10000) : 0) + 1.5, the centre of the box --
+0691: 20 05                                                 ; local.get 5 (cy)
+0693: 43 00 40 1c 46                                        ; f32.const 10000
+0698: 96                                                    ; f32.min
+0699: 43 00 00 00 00                                        ; f32.const 0
+069e: 20 05                                                 ; local.get 5 (cy)
+06a0: 43 00 40 1c c6                                        ; f32.const -10000
+06a5: 60                                                    ; f32.ge
+06a6: 1b                                                    ; select
+06a7: 43 00 00 c0 3f                                        ; f32.const 1.5
+06ac: 92                                                    ; f32.add
+06ad: fd 13                                                 ; f32x4.splat
+06af: 21 15                                                 ; local.set 21 (vcy)
+; -- cz = cz >= -10000 ? min(cz, 10000) : 0 --
+06b1: 20 06                                                 ; local.get 6 (cz)
+06b3: 43 00 40 1c 46                                        ; f32.const 10000
+06b8: 96                                                    ; f32.min
+06b9: 43 00 00 00 00                                        ; f32.const 0
+06be: 20 06                                                 ; local.get 6 (cz)
+06c0: 43 00 40 1c c6                                        ; f32.const -10000
+06c5: 60                                                    ; f32.ge
+06c6: 1b                                                    ; select
+06c7: fd 13                                                 ; f32x4.splat
+06c9: 21 16                                                 ; local.set 22 (vcz)
+06cb: 41 00                                                 ; i32.const 0
+06cd: 21 07                                                 ; local.set 7 (n = 0, byte offset of four flakes)
+06cf: 03 40                                                 ; loop $flake
+; -- p = P[n], sp = fract(7.3 p) --
+06d1: 20 07                                                 ; local.get 7 (n)
+06d3: 41 f0 ff 00                                           ; i32.const 0x3ff0
+06d7: 71                                                    ; i32.and
+06d8: fd 00 04 80 80 27                                     ; v128.load offset=0x9c000 (P)
+06de: 22 08                                                 ; local.tee 8 (p)
+06e0: fd 0c 9a 99 e9 40 9a 99 e9 40 9a 99 e9 40 9a 99 e9 40 ; v128.const f32x4 7.3
+06f2: fd e6 01                                              ; f32x4.mul
+06f5: 22 0b                                                 ; local.tee 11 (tmp)
+06f7: 20 0b                                                 ; local.get 11 (tmp)
+06f9: fd 68                                                 ; f32x4.floor
+06fb: fd e5 01                                              ; f32x4.sub
+06fe: 21 0f                                                 ; local.set 15 (sp)
+; -- phase o1 = 13 p + t (0.3 + 0.5 sp), phase o2 = 1.31 o1 + 0.37 --
+0700: 20 08                                                 ; local.get 8 (p)
+0702: fd 0c 00 00 50 41 00 00 50 41 00 00 50 41 00 00 50 41 ; v128.const f32x4 13
+0714: fd e6 01                                              ; f32x4.mul
+0717: 20 11                                                 ; local.get 17 (vt)
+0719: fd 0c 9a 99 99 3e 9a 99 99 3e 9a 99 99 3e 9a 99 99 3e ; v128.const f32x4 0.3
+072b: 20 0f                                                 ; local.get 15 (sp)
+072d: fd 0c 00 00 00 3f 00 00 00 3f 00 00 00 3f 00 00 00 3f ; v128.const f32x4 0.5
+073f: fd e6 01                                              ; f32x4.mul
+0742: fd e4 01                                              ; f32x4.add
+0745: fd e6 01                                              ; f32x4.mul
+0748: fd e4 01                                              ; f32x4.add
+074b: 22 09                                                 ; local.tee 9 (o1 phase)
+074d: fd 0c 14 ae a7 3f 14 ae a7 3f 14 ae a7 3f 14 ae a7 3f ; v128.const f32x4 1.31
+075f: fd e6 01                                              ; f32x4.mul
+0762: fd 0c a4 70 bd 3e a4 70 bd 3e a4 70 bd 3e a4 70 bd 3e ; v128.const f32x4 0.37
+0774: fd e4 01                                              ; f32x4.add
+0777: 21 0a                                                 ; local.set 10 (o2 phase)
+; -- o1 = osc(o1 phase) --
+0779: 20 09                                                 ; local.get 9 (o1 phase)
+077b: 22 0b                                                 ; local.tee 11 (tmp)
+077d: 20 0b                                                 ; local.get 11 (tmp)
+077f: fd 68                                                 ; f32x4.floor
+0781: fd e5 01                                              ; f32x4.sub
+0784: fd 0c 00 00 00 3f 00 00 00 3f 00 00 00 3f 00 00 00 3f ; v128.const f32x4 0.5
+0796: fd e5 01                                              ; f32x4.sub
+0799: fd e0 01                                              ; f32x4.abs
+079c: fd 0c 00 00 00 40 00 00 00 40 00 00 00 40 00 00 00 40 ; v128.const f32x4 2
+07ae: fd e6 01                                              ; f32x4.mul
+07b1: 22 0b                                                 ; local.tee 11 (u)
+07b3: 20 0b                                                 ; local.get 11 (u)
+07b5: fd e6 01                                              ; f32x4.mul
+07b8: fd 0c 00 00 40 40 00 00 40 40 00 00 40 40 00 00 40 40 ; v128.const f32x4 3
+07ca: 20 0b                                                 ; local.get 11 (u)
+07cc: fd 0c 00 00 00 40 00 00 00 40 00 00 00 40 00 00 00 40 ; v128.const f32x4 2
+07de: fd e6 01                                              ; f32x4.mul
+07e1: fd e5 01                                              ; f32x4.sub
+07e4: fd e6 01                                              ; f32x4.mul
+07e7: fd 0c 00 00 00 c0 00 00 00 c0 00 00 00 c0 00 00 00 c0 ; v128.const f32x4 -2
+07f9: fd e6 01                                              ; f32x4.mul
+07fc: fd 0c 00 00 80 3f 00 00 80 3f 00 00 80 3f 00 00 80 3f ; v128.const f32x4 1
+080e: fd e4 01                                              ; f32x4.add
+0811: 21 09                                                 ; local.set 9 (o1)
+; -- o2 = osc(o2 phase) --
+0813: 20 0a                                                 ; local.get 10 (o2 phase)
+0815: 22 0b                                                 ; local.tee 11 (tmp)
+0817: 20 0b                                                 ; local.get 11 (tmp)
+0819: fd 68                                                 ; f32x4.floor
+081b: fd e5 01                                              ; f32x4.sub
+081e: fd 0c 00 00 00 3f 00 00 00 3f 00 00 00 3f 00 00 00 3f ; v128.const f32x4 0.5
+0830: fd e5 01                                              ; f32x4.sub
+0833: fd e0 01                                              ; f32x4.abs
+0836: fd 0c 00 00 00 40 00 00 00 40 00 00 00 40 00 00 00 40 ; v128.const f32x4 2
+0848: fd e6 01                                              ; f32x4.mul
+084b: 22 0b                                                 ; local.tee 11 (u)
+084d: 20 0b                                                 ; local.get 11 (u)
+084f: fd e6 01                                              ; f32x4.mul
+0852: fd 0c 00 00 40 40 00 00 40 40 00 00 40 40 00 00 40 40 ; v128.const f32x4 3
+0864: 20 0b                                                 ; local.get 11 (u)
+0866: fd 0c 00 00 00 40 00 00 00 40 00 00 00 40 00 00 00 40 ; v128.const f32x4 2
+0878: fd e6 01                                              ; f32x4.mul
+087b: fd e5 01                                              ; f32x4.sub
+087e: fd e6 01                                              ; f32x4.mul
+0881: fd 0c 00 00 00 c0 00 00 00 c0 00 00 00 c0 00 00 00 c0 ; v128.const f32x4 -2
+0893: fd e6 01                                              ; f32x4.mul
+0896: fd 0c 00 00 80 3f 00 00 80 3f 00 00 80 3f 00 00 80 3f ; v128.const f32x4 1
+08a8: fd e4 01                                              ; f32x4.add
+08ab: 21 0a                                                 ; local.set 10 (o2)
+; -- x = X[n] + (wx (0.6 + 0.4 sp) + 0.35 o1) dt --
+08ad: 20 07                                                 ; local.get 7 (n)
+08af: 41 f0 ff 00                                           ; i32.const 0x3ff0
+08b3: 71                                                    ; i32.and
+08b4: fd 00 04 80 80 24                                     ; v128.load offset=0x90000 (X)
+08ba: 20 12                                                 ; local.get 18 (vwx)
+08bc: fd 0c 9a 99 19 3f 9a 99 19 3f 9a 99 19 3f 9a 99 19 3f ; v128.const f32x4 0.6
+08ce: 20 0f                                                 ; local.get 15 (sp)
+08d0: fd 0c cd cc cc 3e cd cc cc 3e cd cc cc 3e cd cc cc 3e ; v128.const f32x4 0.4
+08e2: fd e6 01                                              ; f32x4.mul
+08e5: fd e4 01                                              ; f32x4.add
+08e8: fd e6 01                                              ; f32x4.mul
+08eb: 20 09                                                 ; local.get 9 (o1)
+08ed: fd 0c 33 33 b3 3e 33 33 b3 3e 33 33 b3 3e 33 33 b3 3e ; v128.const f32x4 0.35
+08ff: fd e6 01                                              ; f32x4.mul
+0902: fd e4 01                                              ; f32x4.add
+0905: 20 10                                                 ; local.get 16 (vdt)
+0907: fd e6 01                                              ; f32x4.mul
+090a: fd e4 01                                              ; f32x4.add
+090d: 21 0c                                                 ; local.set 12 (x)
+; -- z = Z[n] + (wz (0.6 + 0.4 sp) + 0.35 o2) dt --
+090f: 20 07                                                 ; local.get 7 (n)
+0911: 41 f0 ff 00                                           ; i32.const 0x3ff0
+0915: 71                                                    ; i32.and
+0916: fd 00 04 80 80 26                                     ; v128.load offset=0x98000 (Z)
+091c: 20 13                                                 ; local.get 19 (vwz)
+091e: fd 0c 9a 99 19 3f 9a 99 19 3f 9a 99 19 3f 9a 99 19 3f ; v128.const f32x4 0.6
+0930: 20 0f                                                 ; local.get 15 (sp)
+0932: fd 0c cd cc cc 3e cd cc cc 3e cd cc cc 3e cd cc cc 3e ; v128.const f32x4 0.4
+0944: fd e6 01                                              ; f32x4.mul
+0947: fd e4 01                                              ; f32x4.add
+094a: fd e6 01                                              ; f32x4.mul
+094d: 20 0a                                                 ; local.get 10 (o2)
+094f: fd 0c 33 33 b3 3e 33 33 b3 3e 33 33 b3 3e 33 33 b3 3e ; v128.const f32x4 0.35
+0961: fd e6 01                                              ; f32x4.mul
+0964: fd e4 01                                              ; f32x4.add
+0967: 20 10                                                 ; local.get 16 (vdt)
+0969: fd e6 01                                              ; f32x4.mul
+096c: fd e4 01                                              ; f32x4.add
+096f: 21 0e                                                 ; local.set 14 (z)
+; -- y = Y[n] + (0.08 o1 - 0.55 - 0.65 sp) dt --
+0971: 20 07                                                 ; local.get 7 (n)
+0973: 41 f0 ff 00                                           ; i32.const 0x3ff0
+0977: 71                                                    ; i32.and
+0978: fd 00 04 80 80 25                                     ; v128.load offset=0x94000 (Y)
+097e: 20 09                                                 ; local.get 9 (o1)
+0980: fd 0c 0a d7 a3 3d 0a d7 a3 3d 0a d7 a3 3d 0a d7 a3 3d ; v128.const f32x4 0.08
+0992: fd e6 01                                              ; f32x4.mul
+0995: fd 0c cd cc 0c 3f cd cc 0c 3f cd cc 0c 3f cd cc 0c 3f ; v128.const f32x4 0.55
+09a7: fd e5 01                                              ; f32x4.sub
+09aa: 20 0f                                                 ; local.get 15 (sp)
+09ac: fd 0c 66 66 26 3f 66 66 26 3f 66 66 26 3f 66 66 26 3f ; v128.const f32x4 0.65
+09be: fd e6 01                                              ; f32x4.mul
+09c1: fd e5 01                                              ; f32x4.sub
+09c4: 20 10                                                 ; local.get 16 (vdt)
+09c6: fd e6 01                                              ; f32x4.mul
+09c9: fd e4 01                                              ; f32x4.add
+09cc: 21 0d                                                 ; local.set 13 (y)
+; -- wrap x: r = x - cx, x = cx + r - 22 floor(r / 22 + 0.5) --
+09ce: 20 0c                                                 ; local.get 12 (x)
+09d0: 20 14                                                 ; local.get 20 (vcx)
+09d2: fd e5 01                                              ; f32x4.sub
+09d5: 22 0b                                                 ; local.tee 11 (r)
+09d7: 20 0b                                                 ; local.get 11 (r)
+09d9: fd 0c 8c 2e 3a 3d 8c 2e 3a 3d 8c 2e 3a 3d 8c 2e 3a 3d ; v128.const f32x4 1/22
+09eb: fd e6 01                                              ; f32x4.mul
+09ee: fd 0c 00 00 00 3f 00 00 00 3f 00 00 00 3f 00 00 00 3f ; v128.const f32x4 0.5
+0a00: fd e4 01                                              ; f32x4.add
+0a03: fd 68                                                 ; f32x4.floor
+0a05: fd 0c 00 00 b0 41 00 00 b0 41 00 00 b0 41 00 00 b0 41 ; v128.const f32x4 22
+0a17: fd e6 01                                              ; f32x4.mul
+0a1a: fd e5 01                                              ; f32x4.sub
+0a1d: 20 14                                                 ; local.get 20 (vcx)
+0a1f: fd e4 01                                              ; f32x4.add
+0a22: 21 0c                                                 ; local.set 12 (x)
+; -- wrap z the same way about cz --
+0a24: 20 0e                                                 ; local.get 14 (z)
+0a26: 20 16                                                 ; local.get 22 (vcz)
+0a28: fd e5 01                                              ; f32x4.sub
+0a2b: 22 0b                                                 ; local.tee 11 (r)
+0a2d: 20 0b                                                 ; local.get 11 (r)
+0a2f: fd 0c 8c 2e 3a 3d 8c 2e 3a 3d 8c 2e 3a 3d 8c 2e 3a 3d ; v128.const f32x4 1/22
+0a41: fd e6 01                                              ; f32x4.mul
+0a44: fd 0c 00 00 00 3f 00 00 00 3f 00 00 00 3f 00 00 00 3f ; v128.const f32x4 0.5
+0a56: fd e4 01                                              ; f32x4.add
+0a59: fd 68                                                 ; f32x4.floor
+0a5b: fd 0c 00 00 b0 41 00 00 b0 41 00 00 b0 41 00 00 b0 41 ; v128.const f32x4 22
+0a6d: fd e6 01                                              ; f32x4.mul
+0a70: fd e5 01                                              ; f32x4.sub
+0a73: 20 16                                                 ; local.get 22 (vcz)
+0a75: fd e4 01                                              ; f32x4.add
+0a78: 21 0e                                                 ; local.set 14 (z)
+; -- wrap y with period 13 about cy + 1.5 --
+0a7a: 20 0d                                                 ; local.get 13 (y)
+0a7c: 20 15                                                 ; local.get 21 (vcy)
+0a7e: fd e5 01                                              ; f32x4.sub
+0a81: 22 0b                                                 ; local.tee 11 (r)
+0a83: 20 0b                                                 ; local.get 11 (r)
+0a85: fd 0c d9 89 9d 3d d9 89 9d 3d d9 89 9d 3d d9 89 9d 3d ; v128.const f32x4 1/13
+0a97: fd e6 01                                              ; f32x4.mul
+0a9a: fd 0c 00 00 00 3f 00 00 00 3f 00 00 00 3f 00 00 00 3f ; v128.const f32x4 0.5
+0aac: fd e4 01                                              ; f32x4.add
+0aaf: fd 68                                                 ; f32x4.floor
+0ab1: fd 0c 00 00 50 41 00 00 50 41 00 00 50 41 00 00 50 41 ; v128.const f32x4 13
+0ac3: fd e6 01                                              ; f32x4.mul
+0ac6: fd e5 01                                              ; f32x4.sub
+0ac9: 20 15                                                 ; local.get 21 (vcy)
+0acb: fd e4 01                                              ; f32x4.add
+0ace: 21 0d                                                 ; local.set 13 (y)
+; -- store X, Y, Z --
+0ad0: 20 07                                                 ; local.get 7 (n)
+0ad2: 41 f0 ff 00                                           ; i32.const 0x3ff0
+0ad6: 71                                                    ; i32.and
+0ad7: 20 0c                                                 ; local.get 12 (x)
+0ad9: fd 0b 04 80 80 24                                     ; v128.store offset=0x90000 (X)
+0adf: 20 07                                                 ; local.get 7 (n)
+0ae1: 41 f0 ff 00                                           ; i32.const 0x3ff0
+0ae5: 71                                                    ; i32.and
+0ae6: 20 0d                                                 ; local.get 13 (y)
+0ae8: fd 0b 04 80 80 25                                     ; v128.store offset=0x94000 (Y)
+0aee: 20 07                                                 ; local.get 7 (n)
+0af0: 41 f0 ff 00                                           ; i32.const 0x3ff0
+0af4: 71                                                    ; i32.and
+0af5: 20 0e                                                 ; local.get 14 (z)
+0af7: fd 0b 04 80 80 26                                     ; v128.store offset=0x98000 (Z)
+; -- n += 16 while n <u 0x4000 --
+0afd: 20 07                                                 ; local.get 7 (n)
+0aff: 41 10                                                 ; i32.const 16
+0b01: 6a                                                    ; i32.add
+0b02: 22 07                                                 ; local.tee 7 (n += 16)
+0b04: 41 80 80 01                                           ; i32.const 0x4000
+0b08: 49                                                    ; i32.lt_u
+0b09: 0d 00                                                 ; br_if $flake
+0b0b: 0b                                                    ; end
+0b0c: 0f                                                    ; return
+0b0d: 0b                                                    ; end
+
+; === Func 5: smoke(dt, t, wx, wz, ox, oy, oz: f32), 128 chimney puffs ===
+; A puff ages by dt. Before 6 s it rises at 0.5 / (1 + 0.7 age) + 0.07 m/s, catches the wind by
+; min(0.15 + 0.45 age, 1) and wanders by osc(5 seed + 0.35 t) (0.05 + 0.06 age). At 6 s it is born again at
+; the chimney mouth (ox, oy, oz), 6 s younger, with seed = fract(7.13 seed + 0.317) choosing its offset.
+; locals are 7 n; f32 8 a, 9 s, 10 tmp, 11 drift, 12 rise
+0b0e: f5 84 80 80 00                                        ; body_size (padded)
+0b13: 02 01 7f 05 7d                                        ; 2 local groups: 1 x i32 (local 7), 5 x f32 (locals 8..12)
+; -- dt = dt >= 0 ? min(dt, 0.1) : 0 --
+0b18: 20 00                                                 ; local.get 0 (dt)
+0b1a: 43 cd cc cc 3d                                        ; f32.const 0.1
+0b1f: 96                                                    ; f32.min
+0b20: 43 00 00 00 00                                        ; f32.const 0
+0b25: 20 00                                                 ; local.get 0 (dt)
+0b27: 43 00 00 00 00                                        ; f32.const 0
+0b2c: 60                                                    ; f32.ge
+0b2d: 1b                                                    ; select
+0b2e: 21 00                                                 ; local.set 0 (dt)
+; -- t = t >= 0 ? min(t, 10000) : 0 --
+0b30: 20 01                                                 ; local.get 1 (t)
+0b32: 43 00 40 1c 46                                        ; f32.const 10000
+0b37: 96                                                    ; f32.min
+0b38: 43 00 00 00 00                                        ; f32.const 0
+0b3d: 20 01                                                 ; local.get 1 (t)
+0b3f: 43 00 00 00 00                                        ; f32.const 0
+0b44: 60                                                    ; f32.ge
+0b45: 1b                                                    ; select
+0b46: 21 01                                                 ; local.set 1 (t)
+; -- wx = wx >= -20 ? min(wx, 20) : 0 --
+0b48: 20 02                                                 ; local.get 2 (wx)
+0b4a: 43 00 00 a0 41                                        ; f32.const 20
+0b4f: 96                                                    ; f32.min
+0b50: 43 00 00 00 00                                        ; f32.const 0
+0b55: 20 02                                                 ; local.get 2 (wx)
+0b57: 43 00 00 a0 c1                                        ; f32.const -20
+0b5c: 60                                                    ; f32.ge
+0b5d: 1b                                                    ; select
+0b5e: 21 02                                                 ; local.set 2 (wx)
+; -- wz = wz >= -20 ? min(wz, 20) : 0 --
+0b60: 20 03                                                 ; local.get 3 (wz)
+0b62: 43 00 00 a0 41                                        ; f32.const 20
+0b67: 96                                                    ; f32.min
+0b68: 43 00 00 00 00                                        ; f32.const 0
+0b6d: 20 03                                                 ; local.get 3 (wz)
+0b6f: 43 00 00 a0 c1                                        ; f32.const -20
+0b74: 60                                                    ; f32.ge
+0b75: 1b                                                    ; select
+0b76: 21 03                                                 ; local.set 3 (wz)
+; -- ox = ox >= -10000 ? min(ox, 10000) : 0 --
+0b78: 20 04                                                 ; local.get 4 (ox)
+0b7a: 43 00 40 1c 46                                        ; f32.const 10000
+0b7f: 96                                                    ; f32.min
+0b80: 43 00 00 00 00                                        ; f32.const 0
+0b85: 20 04                                                 ; local.get 4 (ox)
+0b87: 43 00 40 1c c6                                        ; f32.const -10000
+0b8c: 60                                                    ; f32.ge
+0b8d: 1b                                                    ; select
+0b8e: 21 04                                                 ; local.set 4 (ox)
+; -- oy = oy >= -10000 ? min(oy, 10000) : 0 --
+0b90: 20 05                                                 ; local.get 5 (oy)
+0b92: 43 00 40 1c 46                                        ; f32.const 10000
+0b97: 96                                                    ; f32.min
+0b98: 43 00 00 00 00                                        ; f32.const 0
+0b9d: 20 05                                                 ; local.get 5 (oy)
+0b9f: 43 00 40 1c c6                                        ; f32.const -10000
+0ba4: 60                                                    ; f32.ge
+0ba5: 1b                                                    ; select
+0ba6: 21 05                                                 ; local.set 5 (oy)
+; -- oz = oz >= -10000 ? min(oz, 10000) : 0 --
+0ba8: 20 06                                                 ; local.get 6 (oz)
+0baa: 43 00 40 1c 46                                        ; f32.const 10000
+0baf: 96                                                    ; f32.min
+0bb0: 43 00 00 00 00                                        ; f32.const 0
+0bb5: 20 06                                                 ; local.get 6 (oz)
+0bb7: 43 00 40 1c c6                                        ; f32.const -10000
+0bbc: 60                                                    ; f32.ge
+0bbd: 1b                                                    ; select
+0bbe: 21 06                                                 ; local.set 6 (oz)
+0bc0: 41 00                                                 ; i32.const 0
+0bc2: 21 07                                                 ; local.set 7 (n = 0, byte offset of a puff)
+0bc4: 03 40                                                 ; loop $puff
+; -- a = AGE[n] + dt, s = SEED[n] --
+0bc6: 20 07                                                 ; local.get 7 (n)
+0bc8: 41 fc 03                                              ; i32.const 0x1fc
+0bcb: 71                                                    ; i32.and
+0bcc: 2a 02 80 8c 28                                        ; f32.load offset=0xa0600 (AGE)
+0bd1: 20 00                                                 ; local.get 0 (dt)
+0bd3: 92                                                    ; f32.add
+0bd4: 21 08                                                 ; local.set 8 (a)
+0bd6: 20 07                                                 ; local.get 7 (n)
+0bd8: 41 fc 03                                              ; i32.const 0x1fc
+0bdb: 71                                                    ; i32.and
+0bdc: 2a 02 80 90 28                                        ; f32.load offset=0xa0800 (SEED)
+0be1: 21 09                                                 ; local.set 9 (s)
+0be3: 20 08                                                 ; local.get 8 (a)
+0be5: 43 00 00 c0 40                                        ; f32.const 6
+0bea: 5d                                                    ; f32.lt
+0beb: 45                                                    ; i32.eqz
+0bec: 04 40                                                 ; if $reborn
+; -- reborn: a = a - 6 < 6 ? a - 6 : 0, s = fract(7.13 s + 0.317) --
+0bee: 20 08                                                 ; local.get 8 (a)
+0bf0: 43 00 00 c0 40                                        ; f32.const 6
+0bf5: 93                                                    ; f32.sub
+0bf6: 22 08                                                 ; local.tee 8 (a)
+0bf8: 43 00 00 00 00                                        ; f32.const 0
+0bfd: 20 08                                                 ; local.get 8 (a)
+0bff: 43 00 00 c0 40                                        ; f32.const 6
+0c04: 5d                                                    ; f32.lt
+0c05: 1b                                                    ; select
+0c06: 21 08                                                 ; local.set 8 (a)
+0c08: 20 09                                                 ; local.get 9 (s)
+0c0a: 43 f6 28 e4 40                                        ; f32.const 7.13
+0c0f: 94                                                    ; f32.mul
+0c10: 43 d3 4d a2 3e                                        ; f32.const 0.317
+0c15: 92                                                    ; f32.add
+0c16: 22 09                                                 ; local.tee 9 (s)
+0c18: 20 09                                                 ; local.get 9 (s)
+0c1a: 8e                                                    ; f32.floor
+0c1b: 93                                                    ; f32.sub
+0c1c: 21 09                                                 ; local.set 9 (s)
+; -- X = ox + 0.14 (s - 0.5), Y = oy, Z = oz + 0.14 (fract(3.7 s) - 0.5) --
+0c1e: 20 07                                                 ; local.get 7 (n)
+0c20: 41 fc 03                                              ; i32.const 0x1fc
+0c23: 71                                                    ; i32.and
+0c24: 20 04                                                 ; local.get 4 (ox)
+0c26: 20 09                                                 ; local.get 9 (s)
+0c28: 43 00 00 00 3f                                        ; f32.const 0.5
+0c2d: 93                                                    ; f32.sub
+0c2e: 43 29 5c 0f 3e                                        ; f32.const 0.14
+0c33: 94                                                    ; f32.mul
+0c34: 92                                                    ; f32.add
+0c35: 38 02 80 80 28                                        ; f32.store offset=0xa0000 (SMOKE X)
+0c3a: 20 07                                                 ; local.get 7 (n)
+0c3c: 41 fc 03                                              ; i32.const 0x1fc
+0c3f: 71                                                    ; i32.and
+0c40: 20 05                                                 ; local.get 5 (oy)
+0c42: 38 02 80 84 28                                        ; f32.store offset=0xa0200 (SMOKE Y)
+0c47: 20 07                                                 ; local.get 7 (n)
+0c49: 41 fc 03                                              ; i32.const 0x1fc
+0c4c: 71                                                    ; i32.and
+0c4d: 20 06                                                 ; local.get 6 (oz)
+0c4f: 20 09                                                 ; local.get 9 (s)
+0c51: 43 cd cc 6c 40                                        ; f32.const 3.7
+0c56: 94                                                    ; f32.mul
+0c57: 22 0a                                                 ; local.tee 10 (tmp)
+0c59: 20 0a                                                 ; local.get 10 (tmp)
+0c5b: 8e                                                    ; f32.floor
+0c5c: 93                                                    ; f32.sub
+0c5d: 43 00 00 00 3f                                        ; f32.const 0.5
+0c62: 93                                                    ; f32.sub
+0c63: 43 29 5c 0f 3e                                        ; f32.const 0.14
+0c68: 94                                                    ; f32.mul
+0c69: 92                                                    ; f32.add
+0c6a: 38 02 80 88 28                                        ; f32.store offset=0xa0400 (SMOKE Z)
+0c6f: 05                                                    ; else
+; -- rise = 0.5 / (1 + 0.7 a) + 0.07, drift = min(0.15 + 0.45 a, 1) --
+0c70: 43 00 00 00 3f                                        ; f32.const 0.5
+0c75: 43 00 00 80 3f                                        ; f32.const 1
+0c7a: 20 08                                                 ; local.get 8 (a)
+0c7c: 43 33 33 33 3f                                        ; f32.const 0.7
+0c81: 94                                                    ; f32.mul
+0c82: 92                                                    ; f32.add
+0c83: 95                                                    ; f32.div
+0c84: 43 29 5c 8f 3d                                        ; f32.const 0.07
+0c89: 92                                                    ; f32.add
+0c8a: 21 0c                                                 ; local.set 12 (rise)
+0c8c: 20 08                                                 ; local.get 8 (a)
+0c8e: 43 66 66 e6 3e                                        ; f32.const 0.45
+0c93: 94                                                    ; f32.mul
+0c94: 43 9a 99 19 3e                                        ; f32.const 0.15
+0c99: 92                                                    ; f32.add
+0c9a: 43 00 00 80 3f                                        ; f32.const 1
+0c9f: 96                                                    ; f32.min
+0ca0: 21 0b                                                 ; local.set 11 (drift)
+; -- tmp = osc(5 s + 0.35 t) (0.05 + 0.06 a) --
+0ca2: 20 09                                                 ; local.get 9 (s)
+0ca4: 43 00 00 a0 40                                        ; f32.const 5
+0ca9: 94                                                    ; f32.mul
+0caa: 20 01                                                 ; local.get 1 (t)
+0cac: 43 33 33 b3 3e                                        ; f32.const 0.35
+0cb1: 94                                                    ; f32.mul
+0cb2: 92                                                    ; f32.add
+0cb3: 22 0a                                                 ; local.tee 10 (tmp)
+0cb5: 20 0a                                                 ; local.get 10 (tmp)
+0cb7: 8e                                                    ; f32.floor
+0cb8: 93                                                    ; f32.sub
+0cb9: 43 00 00 00 3f                                        ; f32.const 0.5
+0cbe: 93                                                    ; f32.sub
+0cbf: 8b                                                    ; f32.abs
+0cc0: 43 00 00 00 40                                        ; f32.const 2
+0cc5: 94                                                    ; f32.mul
+0cc6: 22 0a                                                 ; local.tee 10 (u)
+0cc8: 20 0a                                                 ; local.get 10 (u)
+0cca: 94                                                    ; f32.mul
+0ccb: 43 00 00 40 40                                        ; f32.const 3
+0cd0: 20 0a                                                 ; local.get 10 (u)
+0cd2: 43 00 00 00 40                                        ; f32.const 2
+0cd7: 94                                                    ; f32.mul
+0cd8: 93                                                    ; f32.sub
+0cd9: 94                                                    ; f32.mul
+0cda: 43 00 00 00 c0                                        ; f32.const -2
+0cdf: 94                                                    ; f32.mul
+0ce0: 43 00 00 80 3f                                        ; f32.const 1
+0ce5: 92                                                    ; f32.add
+0ce6: 20 08                                                 ; local.get 8 (a)
+0ce8: 43 8f c2 75 3d                                        ; f32.const 0.06
+0ced: 94                                                    ; f32.mul
+0cee: 43 cd cc 4c 3d                                        ; f32.const 0.05
+0cf3: 92                                                    ; f32.add
+0cf4: 94                                                    ; f32.mul
+0cf5: 21 0a                                                 ; local.set 10 (tmp = wander)
+; -- X += (wx drift + tmp) dt, Y += rise dt, Z += (wz drift - 0.8 tmp) dt --
+0cf7: 20 07                                                 ; local.get 7 (n)
+0cf9: 41 fc 03                                              ; i32.const 0x1fc
+0cfc: 71                                                    ; i32.and
+0cfd: 20 07                                                 ; local.get 7 (n)
+0cff: 41 fc 03                                              ; i32.const 0x1fc
+0d02: 71                                                    ; i32.and
+0d03: 2a 02 80 80 28                                        ; f32.load offset=0xa0000 (SMOKE X)
+0d08: 20 02                                                 ; local.get 2 (wx)
+0d0a: 20 0b                                                 ; local.get 11 (drift)
+0d0c: 94                                                    ; f32.mul
+0d0d: 20 0a                                                 ; local.get 10 (tmp)
+0d0f: 92                                                    ; f32.add
+0d10: 20 00                                                 ; local.get 0 (dt)
+0d12: 94                                                    ; f32.mul
+0d13: 92                                                    ; f32.add
+0d14: 38 02 80 80 28                                        ; f32.store offset=0xa0000 (SMOKE X)
+0d19: 20 07                                                 ; local.get 7 (n)
+0d1b: 41 fc 03                                              ; i32.const 0x1fc
+0d1e: 71                                                    ; i32.and
+0d1f: 20 07                                                 ; local.get 7 (n)
+0d21: 41 fc 03                                              ; i32.const 0x1fc
+0d24: 71                                                    ; i32.and
+0d25: 2a 02 80 84 28                                        ; f32.load offset=0xa0200 (SMOKE Y)
+0d2a: 20 0c                                                 ; local.get 12 (rise)
+0d2c: 20 00                                                 ; local.get 0 (dt)
+0d2e: 94                                                    ; f32.mul
+0d2f: 92                                                    ; f32.add
+0d30: 38 02 80 84 28                                        ; f32.store offset=0xa0200 (SMOKE Y)
+0d35: 20 07                                                 ; local.get 7 (n)
+0d37: 41 fc 03                                              ; i32.const 0x1fc
+0d3a: 71                                                    ; i32.and
+0d3b: 20 07                                                 ; local.get 7 (n)
+0d3d: 41 fc 03                                              ; i32.const 0x1fc
+0d40: 71                                                    ; i32.and
+0d41: 2a 02 80 88 28                                        ; f32.load offset=0xa0400 (SMOKE Z)
+0d46: 20 03                                                 ; local.get 3 (wz)
+0d48: 20 0b                                                 ; local.get 11 (drift)
+0d4a: 94                                                    ; f32.mul
+0d4b: 20 0a                                                 ; local.get 10 (tmp)
+0d4d: 43 cd cc 4c bf                                        ; f32.const -0.8
+0d52: 94                                                    ; f32.mul
+0d53: 92                                                    ; f32.add
+0d54: 20 00                                                 ; local.get 0 (dt)
+0d56: 94                                                    ; f32.mul
+0d57: 92                                                    ; f32.add
+0d58: 38 02 80 88 28                                        ; f32.store offset=0xa0400 (SMOKE Z)
+0d5d: 0b                                                    ; end
+; -- AGE[n] = a, SEED[n] = s --
+0d5e: 20 07                                                 ; local.get 7 (n)
+0d60: 41 fc 03                                              ; i32.const 0x1fc
+0d63: 71                                                    ; i32.and
+0d64: 20 08                                                 ; local.get 8 (a)
+0d66: 38 02 80 8c 28                                        ; f32.store offset=0xa0600 (AGE)
+0d6b: 20 07                                                 ; local.get 7 (n)
+0d6d: 41 fc 03                                              ; i32.const 0x1fc
+0d70: 71                                                    ; i32.and
+0d71: 20 09                                                 ; local.get 9 (s)
+0d73: 38 02 80 90 28                                        ; f32.store offset=0xa0800 (SEED)
+; -- n += 4 while n <u 0x200 --
+0d78: 20 07                                                 ; local.get 7 (n)
+0d7a: 41 04                                                 ; i32.const 4
+0d7c: 6a                                                    ; i32.add
+0d7d: 22 07                                                 ; local.tee 7 (n += 4)
+0d7f: 41 80 04                                              ; i32.const 0x200
+0d82: 49                                                    ; i32.lt_u
+0d83: 0d 00                                                 ; br_if $puff
+0d85: 0b                                                    ; end
+0d86: 0f                                                    ; return
+0d87: 0b                                                    ; end

@@ -1,0 +1,17 @@
+{
+  "name": "snow-cottage",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "bake": "node materials/bake.mjs",
+    "build": "node web/build.mjs",
+    "test": "node --test tests/",
+    "check": "./check.sh"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.10",
+    "pngjs": "7.0.0",
+    "vgpu": "0.7.1"
+  }
+}
