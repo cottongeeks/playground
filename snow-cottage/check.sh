@@ -2,7 +2,7 @@
 # snow-cottage: every gate on src/wasm32/snow.hex, the committed snow.wasm, the JS twin and the page.
 # Exits non-zero on the first failure. Needs zero (>= 0.20.0), jq and node on PATH, and `npm ci` run.
 #   ./check.sh          all gates
-#   ./check.sh --bake   also re-bake the vgpu materials, which fails if any tile does not tile
+#   ./check.sh --bake   also render the vgpu materials headless, which fails if any tile does not tile
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.zerolang/bin:$PATH"
@@ -79,7 +79,7 @@ step "node --test (V8 runs snow.wasm against the JS twin, bit for bit)"
 node --test tests/
 
 if [ "${1:-}" = "--bake" ]; then
-  step "bake the vgpu materials (each must tile exactly)"
+  step "render the vgpu materials (each must tile exactly)"
   node materials/bake.mjs
 fi
 
@@ -88,11 +88,12 @@ out=$(node web/build.mjs)
 printf '%s\n' "$out"
 page=snow-cottage.html
 bytes=$(wc -c <$page)
-[ "$bytes" -lt 327680 ] || fail "$page is $bytes bytes, over 320 KB"
-printf 'ok  %s bytes, under 320 KB\n' "$bytes"
+[ "$bytes" -lt 409600 ] || fail "$page is $bytes bytes, over 400 KB"
+printf 'ok  %s bytes, under 400 KB\n' "$bytes"
 grep -q 'AGFzbQ' $page || fail "$page does not carry the wasm module"
-[ "$(grep -o 'data:image/webp;base64' $page | wc -l)" -eq 3 ] || fail "$page does not carry all three material atlases"
+# Prepared vgpu shaders: the renderer, the texture bake and the 13 materials.
+[ "$(grep -o 'sourceChecksum:"' $page | wc -l)" -eq 15 ] || fail "$page does not carry all 15 prepared shaders"
 if grep -Eo '(src|href)="[a-z]+:|https?://|fetch\(' $page | grep -v 'data:' | head -1 | grep -q .; then fail "$page loads something from outside itself"; fi
-printf 'ok  carries snow.wasm and the three atlases, loads nothing else\n'
+printf 'ok  carries snow.wasm and 15 prepared shaders, loads nothing else\n'
 
 printf '\nall checks passed\n'

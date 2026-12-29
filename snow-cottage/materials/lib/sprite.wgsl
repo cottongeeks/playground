@@ -1,5 +1,5 @@
 // Helpers for foliage sprites: cards cut out by their alpha, which do not tile. uv (0, 0) is the
-// top left of the image and v grows downward, as WebGL samples it.
+// top left of the image and v grows downward, as WebGPU samples it.
 import { pcg2d, unitFloat } from "@vgpu/wgsl-std/hash";
 
 export fn rnd(i: i32, seed: u32) -> vec2f {

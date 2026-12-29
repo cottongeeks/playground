@@ -1,17 +1,13 @@
-// Boots the summit: physics (wasm, or its JS twin), the snowpack, geometry, renderer, sound and
-// input, then runs the frame loop. Each frame the wind blows the flakes and the chimney smoke, the
+// Boots the summit: the wasm physics, the snowpack, geometry, the WebGPU renderer, sound and input,
+// then runs the frame loop. Each frame the wind blows the flakes and the chimney smoke, the
 // walker's boots and any snowballs press into the snowpack, and one band of rows settles.
 import wasmBytes from "../../snow.wasm";
-import atlasColorUrl from "../../materials/atlas-color.webp";
-import atlasHeightUrl from "../../materials/atlas-height.webp";
-import atlasFoliageUrl from "../../materials/atlas-foliage.webp";
-import { BYTES, FLAKES, PUFFS, createPhysics, jsPhysics } from "./physics.js";
+import { FLAKES, PUFFS, createPhysics } from "./physics.js";
 import { CAP, COTTAGE, HALF, START, TALUS, TREES, ROCKS, collide, seedSnowpack, toGrid } from "./world.js";
 import { CHIMNEY, LIGHTS, buildFar, buildGrid, buildStatic } from "./meshes.js";
-import { createRenderer } from "./render.js";
-import { createCpuRenderer } from "./cpu.js";
+import { createRenderer } from "./gpu.js";
 import { createAudio } from "./audio.js";
-import { clamp, m4, mix, noise2, random, smoothstep, v3 } from "./math.js";
+import { clamp, mix, noise2, random, smoothstep, v3 } from "./math.js";
 
 const $ = (s) => document.querySelector(s);
 const status = $("#status");
@@ -50,19 +46,11 @@ function blend(a, b, k) {
   return out;
 }
 
-async function image(url) {
-  const img = new Image();
-  img.src = url;
-  await img.decode();
-  return img;
-}
-
 async function main() {
   say("Building the summit…");
   await new Promise((r) => setTimeout(r, 0));
-  // ?physics=js runs the JS twin instead of the wasm module, as browsers without WebAssembly do.
   const params = new URLSearchParams(location.search);
-  const phys = params.get("physics") === "js" ? jsPhysics(new ArrayBuffer(BYTES)) : await createPhysics(wasmBytes);
+  const phys = await createPhysics(wasmBytes);
   const rnd = random(4242);
   for (let n = 0; n < FLAKES; n++) {
     phys.flakeX[n] = START.x + (rnd() - 0.5) * 22;
@@ -77,48 +65,13 @@ async function main() {
     phys.smokeSeed[n] = rnd();
     phys.smokeX[n] = CHIMNEY.x; phys.smokeY[n] = CHIMNEY.top; phys.smokeZ[n] = CHIMNEY.z;
   }
-  const lamps = { pos: new Float32Array(20), dir: new Float32Array(15) };
-  const halos = new Float32Array(LIGHTS.length * 5);
-  LIGHTS.forEach((l, k) => {
-    lamps.pos.set([...l.p, l.dir ? 1 : 0], k * 4);
-    lamps.dir.set(l.dir || [0, 1, 0], k * 3);
-    const at = l.dir ? v3.sub(l.p, v3.scale(l.dir, 0.3)) : l.p;
-    halos.set([...at, l.dir ? 0.95 : 0.55, 1], k * 5);
-  });
-  const [atlasColor, atlasHeight, atlasFoliage] = await Promise.all([image(atlasColorUrl), image(atlasHeightUrl), image(atlasFoliageUrl)]);
-  let canvas = $("#view");
-  const scene = { phys, undisturbed, statics, atlasColor, atlasHeight, atlasFoliage, lamps, halos };
-  // No GPU? The CPU draws it all. A canvas that ever held a WebGL context cannot draw 2D, so the CPU
-  // renderer gets a fresh one in its place, and the input handlers move over to it.
-  function cpuRenderer() {
-    const fresh = canvas.cloneNode(false);
-    canvas.replaceWith(fresh);
-    canvas = fresh;
-    wire?.(canvas);
-    const r = createCpuRenderer(canvas, scene);
-    if (params.get("scale")) r.fix(Number(params.get("scale")));
-    return r;
-  }
-  let renderer, wire = null;
-  try {
-    if (params.get("render") === "cpu") renderer = cpuRenderer();
-    else {
-      try {
-        renderer = await createRenderer(canvas, { ...scene, grid: buildGrid(), far: buildFar() });
-      } catch (err) {
-        console.warn("WebGL2 failed, drawing on the CPU instead:", err);
-        renderer = cpuRenderer();
-      }
-    }
-  } catch (err) {
-    say(`${err.message.split("\n")[0]}`);
-    console.error(err);
-    return;
-  }
-  if (params.get("scale") && renderer.kind === "webgl2") renderer.fix(Number(params.get("scale")));
+  // Windows and the lantern: where they are and which way they shine (w = 0: all round), and a halo each.
+  const lamps = { pos: LIGHTS.map((l) => [...l.p, l.dir ? 1 : 0]), dir: LIGHTS.map((l) => [...(l.dir || [0, 1, 0]), 0]) };
+  const halos = new Float32Array(LIGHTS.flatMap((l) => [...(l.dir ? v3.sub(l.p, v3.scale(l.dir, 0.3)) : l.p), l.dir ? 0.95 : 0.55, 1]));
+  const canvas = $("#view");
+  // ?scale=0.5 renders at half resolution, for slow GPUs and automated checks.
+  const renderer = await createRenderer(canvas, { phys, undisturbed, statics, grid: buildGrid(), far: buildFar(), lamps, halos }, { scale: Number(params.get("scale")) || 1 });
   let capture = null; // resolves with the canvas as a PNG data URL right after the next frame
-  if (renderer.kind === "webgl2")
-    canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); renderer = cpuRenderer(); }, { once: true });
   const audio = createAudio();
 
   // ---- state ----
@@ -132,7 +85,7 @@ async function main() {
   const keys = new Set();
   let time = 8, band = 1, last = performance.now(), audioClock = 0;
   const balls = [], parts = [], partData = new Float32Array(1024 * 5);
-  let lastFrame = null;
+  let lastFrame = null, frames = 0;
 
   function setMode(next) {
     if (!PRESETS[next]) return;
@@ -182,10 +135,9 @@ async function main() {
   // Where a screen point's ray first meets the snow, by marching along it through the height field.
   function pick(sx, sy) {
     if (!lastFrame) return null;
-    const inv = m4.invert(lastFrame.nearVP);
+    const { fwd, right, up, tanX, tanY } = lastFrame;
     const nx = (sx / canvas.clientWidth) * 2 - 1, ny = 1 - (sy / canvas.clientHeight) * 2;
-    const a = m4.transform(inv, [nx, ny, -1]), b = m4.transform(inv, [nx, ny, 1]);
-    const d = v3.norm(v3.sub(b, a)), o = eyePos();
+    const d = v3.norm(v3.add(fwd, v3.add(v3.scale(right, nx * tanX), v3.scale(up, ny * tanY)))), o = eyePos();
     let t = 0.3, prev = 0.3;
     while (t < 60) {
       const p = v3.add(o, v3.scale(d, t));
@@ -392,11 +344,7 @@ async function main() {
       lastTap = { t: nowT, x: e.clientX, y: e.clientY };
     }
   };
-  const noMenu = (e) => e.preventDefault();
-  wire = (c) => {
-    for (const [type, fn] of [["pointerdown", press], ["pointermove", move], ["pointerup", up], ["pointercancel", up], ["contextmenu", noMenu]]) c.addEventListener(type, fn);
-  };
-  wire(canvas);
+  for (const [type, fn] of [["pointerdown", press], ["pointermove", move], ["pointerup", up], ["pointercancel", up], ["contextmenu", (e) => e.preventDefault()]]) canvas.addEventListener(type, fn);
   addEventListener("keydown", (e) => {
     if (e.target.closest && e.target.closest("button") && (e.code === "Space" || e.code === "Enter")) return;
     if (e.code === "Space") { e.preventDefault(); if (!e.repeat) throwForward(); return; }
@@ -423,10 +371,8 @@ async function main() {
   document.addEventListener("visibilitychange", () => audio.hush(document.hidden));
 
   // ---- frame loop ----
-  let slow = 16;
   function frame(nowMs) {
     const dt = Math.min(0.05, (nowMs - last) / 1000);
-    slow += ((nowMs - last) - slow) * 0.05;
     last = nowMs;
     time += dt;
     if (fade < 1) {
@@ -443,6 +389,8 @@ async function main() {
     spindrift(dt, wind);
     const partCount = stepParts(dt, wind);
     phys.settle(band, 32, 0.25, TALUS, light.snowfall * 0.0008, CAP);
+    const ahead = lastFrame?.done;
+    frames++;
     band += 32;
     if (band > 253) band = 1;
     lastFrame = renderer.draw({
@@ -450,8 +398,7 @@ async function main() {
       light, snowfall: light.snowfall, parts: partData, partCount,
       ball: balls.length ? new Float32Array(balls.flatMap((b) => [...b.p, 0.075, 1])) : null,
     });
-    renderer.adapt(slow);
-    if (capture) { capture(canvas.toDataURL("image/png")); capture = null; }
+    if (capture) { renderer.capture().then(capture); capture = null; }
     audioClock += dt;
     if (audioClock > 0.1) {
       audioClock = 0;
@@ -463,16 +410,14 @@ async function main() {
         fire: 1 / (1 + (Math.max(0, fd - 2) / 2.5) ** 2), firePan: panOf(COTTAGE.x, COTTAGE.z), creak: 0.5 + 0.5 / (1 + fd * 0.2), creakPan: panOf(COTTAGE.x, COTTAGE.z),
       });
     }
-    requestAnimationFrame(frame);
+    // At most one frame waits on the GPU, so a slow GPU never falls behind.
+    Promise.resolve(ahead).then(() => requestAnimationFrame(frame));
   }
   say("");
   document.body.classList.add("ready");
   requestAnimationFrame((t) => { last = t; frame(t); });
-  // A small handle for automated checks: where you are and what physics backs the page.
-  window.summit = {
-    physics: phys.kind, get renderer() { return renderer.kind; }, player, setMode, throwAt, get scale() { return renderer.scale; },
-    capture: () => new Promise((r) => { capture = r; }),
-  };
+  // A small handle for automated checks.
+  window.summit = { player, setMode, throwAt, capture: () => new Promise((r) => { capture = r; }), get frames() { return frames; } };
 }
 
 main().catch((err) => { console.error(err); say(err.message); });

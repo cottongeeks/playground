@@ -150,7 +150,7 @@ function rock(b, c, r, seed, m, { squash = 0.7, level = 2, flat = true, lump = 0
 }
 
 // ---- trees and plants ----
-// Foliage is cut out of the vgpu foliage atlas (see FOLIAGE in materials/bake.mjs) by its alpha.
+// Foliage cards are cut out by the coverage of the vgpu foliage materials (materials/foliage/).
 
 // A strip along pts: at each point two vertices, at p - side and p + side, with uv(i, 0) and uv(i, 1).
 function ribbon(b, pts, sides, nrms, uv, mAt) {
@@ -647,8 +647,8 @@ export function buildGrid() {
 // The far mountain and the ranges around it, out to about 10 km, as a grid with the simulated square
 // cut out. Lines along each axis meet the grid's border every 15 cells so the two share vertices;
 // spacing then grows by 4% per line outward, and extra lines run through each named peak's top.
-// The CPU renderer asks for a coarser mesh: fewer lines (growth, lines) and fewer round the peaks.
-export function buildFar({ growth = 1.04, lines = 150, around = [-420, -280, -180, -110, -60, -25, 0, 25, 60, 110, 180, 280, 420] } = {}) {
+export function buildFar() {
+  const growth = 1.04, lines = 150, around = [-420, -280, -180, -110, -60, -25, 0, 25, 60, 110, 180, 280, 420];
   const inner = [];
   for (let k = 0; k <= 17; k++) inner.push(-HALF + k * 15 * CELL);
   const outer = [];

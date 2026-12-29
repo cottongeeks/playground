@@ -1,7 +1,8 @@
 // The snow physics: the hand-written wasm module (src/wasm32/snow.hex) and a plain JS twin of it.
-// Both follow intent.md and share one memory layout, so the page can read flakes, smoke and the
-// snowpack straight out of memory either way. The twin rounds every step to f32 with Math.fround,
-// in the module's operation order, so the two agree bit for bit (tests/physics.test.mjs checks it).
+// Both follow intent.md and share one memory layout; the page runs the module and reads flakes, smoke
+// and the snowpack straight out of its memory. The twin is the readable reference the tests hold the
+// module to: it rounds every step to f32 with Math.fround, in the module's operation order, so the
+// two agree bit for bit (tests/physics.test.mjs).
 
 export const GRID = 256;
 export const FLAKES = 4096;
@@ -23,19 +24,11 @@ function views(buffer) {
   };
 }
 
-// Instantiates the module, or the JS twin when WebAssembly (or SIMD) is unavailable.
+// Instantiates the module. The page runs only this; the twin is for the tests.
 export async function createPhysics(wasmBytes) {
-  try {
-    const { instance } = await WebAssembly.instantiate(wasmBytes, {});
-    const e = instance.exports;
-    return {
-      kind: "wasm",
-      ...views(e.memory.buffer),
-      height: e.height, stamp: e.stamp, settle: e.settle, flakes: e.flakes, smoke: e.smoke,
-    };
-  } catch {
-    return jsPhysics(new ArrayBuffer(BYTES));
-  }
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  const e = instance.exports;
+  return { ...views(e.memory.buffer), height: e.height, stamp: e.stamp, settle: e.settle, flakes: e.flakes, smoke: e.smoke };
 }
 
 const f = Math.fround;
