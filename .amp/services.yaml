@@ -1,0 +1,5 @@
+services:
+  filmroom:
+    cwd: Filmroom
+    command: bun ../.amp/filmroom.mjs
+    portal: true
