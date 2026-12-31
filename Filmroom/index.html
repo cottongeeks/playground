@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1b1b1d">
+  <title>Filmroom · Film lab</title>
+  <link rel="icon" href="mark.svg">
+  <link rel="preload" href="inter-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="coast.jpg" as="image">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.mjs" type="module"></script>
+</head>
+<body>
+  <svg aria-hidden="true" class="icons" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="photo" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5-11 11"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 19V5a1 1 0 0 1 1-1h5l3 3h7a1 1 0 0 1 1 1v3M3 19l3-8h16l-3 8H3z"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M3 15v4q0 2 2 2h14q2 0 2-2v-4"/></symbol>
+    <symbol id="undo" viewBox="0 0 24 24"><path d="m8 4-5 5 5 5M3 9h11a6 6 0 0 1 0 12h-4"/></symbol>
+    <symbol id="reset-icon" viewBox="0 0 24 24"><path d="M3 4v6h6M3.4 10a8.7 8.7 0 1 1 1 7"/></symbol>
+    <symbol id="add" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="split-icon" viewBox="0 0 24 24"><path d="M12 2v20m-3-17H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h5m6 0h5a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-5"/><path d="M15 8h3v8h-3" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/></symbol>
+    <symbol id="collapse" viewBox="0 0 24 24"><path d="M9 4v5H4m16 0h-5V4M4 15h5v5m6 0v-5h5"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6" stroke-width="3"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
+    <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></symbol>
+    <symbol id="flask" viewBox="0 0 24 24"><path d="M8 3h8m-6 0v7l-6 9q-1 2 1 2h14q2 0 1-2l-6-9V3M7 15h10"/></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+  </svg>
+  <header>
+    <div class="brand"><img src="mark.svg" width="36" height="29" alt="">Filmroom</div>
+    <div id="file"><svg><use href="#photo"/></svg><span id="name">Pacific Coast.jpg</span><span id="size"></span></div>
+    <div class="actions">
+      <input type="file" id="picker" hidden accept="image/*">
+      <button class="button" id="open" title="Open a photo, drop it here or paste it (Ctrl/⌘ V)"><svg><use href="#folder"/></svg>Open<span> photo</span></button>
+      <button class="button primary" id="export" disabled><svg><use href="#download"/></svg>Export<span> JPG</span></button>
+    </div>
+  </header>
+
+  <main>
+    <section class="viewer" aria-label="Photo preview">
+      <div id="stage">
+        <div id="frame">
+          <canvas id="after" aria-label="Developed photo"></canvas>
+          <canvas id="before" aria-label="Original photo"></canvas>
+          <button id="spot" hidden aria-label="Move exposure spot with arrow keys"></button>
+          <div id="comparison">
+            <span class="tag">Original</span><span class="tag" id="result-name"></span>
+            <div class="divider"><div><svg class="flip"><use href="#chevron"/></svg><svg><use href="#chevron"/></svg></div></div>
+            <input type="range" id="wipe" value="50" aria-label="Before and after divider">
+          </div>
+        </div>
+      </div>
+      <div class="tools">
+        <div class="history">
+          <button id="back" class="icon" disabled title="Undo (Ctrl/⌘ Z)" aria-label="Undo"><svg><use href="#undo"/></svg></button>
+          <button id="forward" class="icon" disabled title="Redo (Ctrl/⌘ Shift Z)" aria-label="Redo"><svg class="flip"><use href="#undo"/></svg></button>
+        </div>
+        <div class="zoom">
+          <button id="smaller" class="icon" aria-label="Zoom out" title="Zoom out"><svg><use href="#minus"/></svg></button>
+          <button id="fit" title="Fit image to window">Fit</button>
+          <button id="larger" class="icon" aria-label="Zoom in" title="Zoom in"><svg><use href="#add"/></svg></button>
+        </div>
+        <div class="modes">
+          <button id="compare" aria-pressed="false" title="Compare (C) · Hold Space for original"><svg><use href="#split-icon"/></svg>Compare</button>
+          <button id="expand-view" class="icon" title="Expand preview (F)" aria-label="Expand preview"><svg><use href="#expand"/></svg></button>
+        </div>
+      </div>
+    </section>
+
+    <section class="stocks" aria-label="Film stocks">
+      <div class="row">
+        <h2>Film stocks</h2>
+        <nav aria-label="Filter film stocks">
+          <button aria-pressed="true" data-family="">All</button>
+          <button aria-pressed="false" data-family="Colour negative">Color</button>
+          <button aria-pressed="false" data-family="Slide">Slide</button>
+          <button aria-pressed="false" data-family="Cinema">Cinema</button>
+          <button aria-pressed="false" data-family="Black and white">B&amp;W</button>
+        </nav>
+        <div class="arrows">
+          <button id="previous" class="icon" aria-label="Previous stocks"><svg class="flip"><use href="#chevron"/></svg></button>
+          <button id="next" class="icon" aria-label="Next stocks"><svg><use href="#chevron"/></svg></button>
+        </div>
+      </div>
+      <div id="strip"></div>
+    </section>
+
+    <aside aria-label="Develop">
+      <div class="panel">
+        <div class="stock">
+          <div class="roll" aria-hidden="true">
+            <div class="leader"></div><div class="spool"></div>
+            <div class="can"><b></b><em></em><strong></strong><small>36 EXP &nbsp; · &nbsp; 135</small></div>
+          </div>
+          <div><div id="maker"></div><h1></h1><div id="type"></div></div>
+        </div>
+        <div class="graph"><canvas id="hist" width="768" height="168" aria-label="RGB histogram of developed photo"></canvas></div>
+        <div class="adjust">
+          <div class="row"><h2>Adjustments</h2><button id="reset"><svg><use href="#reset-icon"/></svg>Reset</button></div>
+          <div id="basic"></div>
+        </div>
+        <details><summary><svg><use href="#flask"/></svg>Film process<svg><use href="#chevron"/></svg></summary><div id="process"></div></details>
+        <details id="paper-panel">
+          <summary><svg><use href="#layers"/></svg>Paper &amp; print<svg><use href="#chevron"/></svg></summary>
+          <div id="print"></div>
+          <div class="local">
+            <div class="row">Dodge &amp; burn<button id="new-spot">+ Add spot</button></div>
+            <div id="spot-settings" hidden>
+              <div class="row"><select id="spots" aria-label="Active spot"></select><button id="remove">Remove</button></div>
+              <div id="spot-sliders"></div>
+              <div class="row"><span>Drag the circle on the photo.</span><button id="done">Done</button></div>
+            </div>
+          </div>
+        </details>
+      </div>
+      <footer><button id="about" title="About Filmroom"><svg><use href="#lock"/></svg>Photos stay on your device<svg><use href="#info"/></svg></button></footer>
+    </aside>
+  </main>
+  <div id="drop" hidden>Drop a photo to open</div>
+  <div id="notice" role="status" hidden></div>
+  <dialog id="save" aria-labelledby="export-title">
+    <div class="row"><h2 id="export-title">Export JPG</h2><button class="icon close" aria-label="Close"><svg><use href="#close"/></svg></button></div>
+    <div id="proof"><progress max="1" aria-label="Developing photo"></progress><img hidden alt="Exported JPG preview"></div>
+    <div class="row"><span id="filename"></span><span id="resolution"></span></div>
+    <div class="actions"><button class="button" id="save-as" hidden>Save as…</button><a class="button primary" id="download-jpg" hidden><svg><use href="#download"/></svg>Download JPG</a></div>
+    <p role="status" id="export-note"></p>
+  </dialog>
+  <dialog id="credits" aria-labelledby="about-title">
+    <div class="row"><h2 id="about-title">About Filmroom</h2><button class="icon close" aria-label="Close"><svg><use href="#close"/></svg></button></div>
+    <p>Open, drop or paste a photo. Press C to compare, hold Space to see the original, or press F for a larger view. Double-click a slider to reset it.</p>
+    <p>Active renderer: <strong id="renderer"></strong>. Filmroom uses WebGPU on supported devices and falls back to <a href="https://blood-lang.org/">Blood</a> compiled to WebAssembly. Photos stay on your device. JPG exports keep up to 24 megapixels.</p>
+    <p>Based on <a href="https://github.com/almonk/bloom/blob/main/docs/film-lab.md">Bloom’s Film Lab</a> by Alasdair Monk. Color profiles © 2026 Andrea Volpato, <a href="https://github.com/andreavolpato/spektrafilm">spektrafilm</a>, resampled by Bloom, <a href="data/FILM_DATA_LICENSE.txt">CC BY-SA 4.0</a>. Black and white data from Kodak and Ilford. The sample image is AI-generated.</p>
+  </dialog>
+</body>
+</html>

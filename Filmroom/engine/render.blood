@@ -1,0 +1,272 @@
+namespace filmroom
+
+// Blood implementation of the Film Lab image formation model. The caller
+// supplies calibrated layer tables (calibrate.mjs) and a strip of sRGB pixels.
+// Four lanes keep the three emulsions and shared grain together during blur.
+
+fn splat(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+fn curve(p: [f32], start: u64, layer: u64, x: f32) -> f32 {
+    let t = std.f32.clamp((x - p[22]) / p[23], 0.0, 126.999)
+    let i = start + layer * 128 + t.to_u32().to_u64()
+    p[i] + (p[i + 1] - p[i]) * (t - std.f32.floor(t))
+}
+
+fn product(p: [f32], i: u64, v: [f32; 3]) -> f32 {
+    v[0] * p[i] + v[1] * p[i + 1] + v[2] * p[i + 2]
+}
+
+// Precompute the transmission of the clear base under each wavelength of
+// the illuminant. Absorption by the developed image is evaluated per pixel.
+fn light(p: [f32], base: u64, weights: u64) -> [f32; 123] {
+    let out = [0.0f32; 123]
+    for w in 0..41u64 {
+        let t = std.f32.exp(-2.302585f32 * p[base + w])
+        for c in 0..3u64 { out[c * 41 + w] = t * p[weights + c * 41 + w] }
+    }
+    out
+}
+
+fn spectral(p: [f32], dye: u64, d: [f32; 3], lamp: [f32; 123], transmission: [f32]) -> [f32; 3] {
+    let r = 0.0f32
+    let g = 0.0f32
+    let b = 0.0f32
+    for w in 0..41u64 {
+        let i = dye + w
+        let density = d[0] * p[i] + d[1] * p[i + 41] + d[2] * p[i + 82]
+        // Interpolate 10^(-density) at 1/512 density increments.
+        let pos = std.f32.clamp(density * 512.0 + 1024.0, 0.0, 8191.0)
+        let j = pos.to_u32().to_u64()
+        let t = transmission[j] + (transmission[j + 1] - transmission[j]) * (pos - std.f32.floor(pos))
+        r += t * lamp[w]
+        g += t * lamp[w + 41]
+        b += t * lamp[w + 82]
+    }
+    [r, g, b]
+}
+
+// A separable Gaussian for small dye clouds. For wider light scatter, use
+// three boxes matched to the target variance, with a running sum per line.
+fn sweep(src: [simd<f32, 4>], mut dst: [simd<f32, 4>], n: u64, stride: u64, sigma: f32) {
+    let radius = std.f32.floor(sigma).to_u64()
+    let scale = splat(1.0 / (2 * radius + 1).to_f32())
+    let a = std.f32.exp(-0.5 / (sigma * sigma))
+    let b = a * a * a * a
+    let mid = splat(1.0 / (1.0 + 2.0 * (a + b)))
+    let near = mid * splat(a)
+    let far = mid * splat(b)
+    for line in 0..src.len() / n {
+        let first = if stride == 1 { line * n } else { line }
+        let last = first + (n - 1) * stride
+        if sigma < 1.5 {
+            for k in 0..n {
+                let at = first + k * stride
+                let l = if k == 0 { first } else { at - stride }
+                let r = std.num.min(last, at + stride)
+                let ll = if k < 2 { first } else { l - stride }
+                let rr = std.num.min(last, r + stride)
+                dst[at] = mid * src[at] + near * (src[l] + src[r]) + far * (src[ll] + src[rr])
+            }
+        } else {
+            let total = src[first] * splat((radius + 1).to_f32())
+            for k in 1..radius + 1 { total = total + src[std.num.min(last, first + k * stride)] }
+            dst[first] = total * scale
+            for k in 1..n {
+                let at = first + k * stride
+                let l = if k <= radius { first } else { at - (radius + 1) * stride }
+                let r = std.num.min(last, at + radius * stride)
+                total = total + (src[r] - src[l])
+                dst[at] = total * scale
+            }
+        }
+    }
+}
+
+fn blur(mut layer: [simd<f32, 4>], mut tmp: [simd<f32, 4>], width: u64, sigma: f32) {
+    if sigma < 0.25 { return }
+    let count = if sigma < 1.5 { 1u64 } else { 3u64 }
+    for _ in 0..count {
+        sweep(layer, mut tmp, width, 1, sigma)
+        sweep(tmp, mut layer, layer.len() / width, width, sigma)
+    }
+}
+
+fn scatter(mut layer: [simd<f32, 4>], mut tmp: [simd<f32, 4>], width: u64,
+           sigma: f32, ratio: f32, mix: f32, amount: simd<f32, 4>) {
+    let narrow = layer.to_vec()
+    let wide = layer.to_vec()
+    blur(mut narrow, mut tmp, width, sigma)
+    blur(mut wide, mut tmp, width, sigma * ratio)
+    for i in 0..layer.len() {
+        let diffused = splat(mix) * narrow[i] + splat(1.0 - mix) * wide[i]
+        layer[i] = layer[i] + amount * (diffused - layer[i])
+    }
+}
+
+// Coordinate-based noise keeps the grain fixed across re-renders and tiles.
+@overflow(wrap)
+fn scramble(x: u32) -> u32 {
+    let a = (x ^ (x >> 16)) * 0x7feb352du32
+    let b = (a ^ (a >> 15)) * 0x846ca68bu32
+    b ^ (b >> 16)
+}
+
+fn noise(mut field: [simd<f32, 4>], width: u64, top: u32, seed: u32, normal: [f32]) {
+    for y in 0..field.len() / width {
+        let row = scramble((top + y.to_u32()).wrapping_add(scramble(seed)))
+        for x in 0..width {
+            let h = scramble(row.wrapping_add(x.to_u32()))
+            let k = scramble(h)
+            field[y * width + x] = std.simd.f32x4.from_array([
+                normal[(h & 4095).to_u64()], normal[(h >> 20).to_u64()],
+                normal[(k & 4095).to_u64()], normal[(k >> 20).to_u64()]])
+        }
+    }
+}
+
+fn granularity(d: f32, kind: f32) -> f32 {
+    if kind == 2.0 { return std.f32.sqrt(d + 0.02) }
+    if kind == 1.0 { return std.f32.pow(d + 0.02, 0.75) }
+    // Kodak Vision3 RMS relative to density 1, interpolated piecewise.
+    if d < 0.05 { return 1.1 + 7.0 * d }
+    if d < 0.10 { return 1.45 + 4.0 * (d - 0.05) }
+    if d < 0.25 { return 1.65 - (d - 0.10) / 3.0 }
+    if d < 0.50 { return 1.60 - 1.4 * (d - 0.25) }
+    if d < 0.75 { return 1.25 - 0.8 * (d - 0.50) }
+    if d < 1.0 { return 1.05 - 0.2 * (d - 0.75) }
+    1.0
+}
+
+fn finish(mut rgba: [u8], rgb: [f32; 3], strength: f32, fade: f32, dither: f32) {
+    // Project out-of-gamut colours toward their luminance to preserve hue.
+    let y = std.f32.clamp(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2], 0.0, 1.0)
+    let scale = 1.0f32
+    for v in rgb {
+        if v < 0.0 { scale = std.f32.min(scale, y / (y - v)) }
+        if v > 1.0 { scale = std.f32.min(scale, (1.0 - y) / (v - y)) }
+    }
+    for c in 0..3u64 {
+        let linear = y + (rgb[c] - y) * scale
+        let gamma = if linear <= 0.0031308 { 12.92 * linear } else { 1.055 * std.f32.pow(linear, 1.0 / 2.4) - 0.055 }
+        let value = 255.0 * (gamma + fade * (0.22 - 0.30 * gamma)) + dither
+        let old = rgba[c].to_f32()
+        rgba[c] = std.f32.clamp(old + strength * (value - old) + 0.5, 0.0, 255.0).to_u8()
+    }
+}
+
+@export("filmroom_render")
+pub fn render(p: [f32], mut rgba: [u8], width: u32, height: u32, top: u32) -> u32 {
+    let w = width.to_u64()
+    let pixels = rgba.len() / 4
+    if p.len() < 1822 || w == 0 || pixels == 0 || pixels * 4 != rgba.len() || pixels % w != 0
+        || top.to_u64() + pixels / w > height.to_u64() || p[46] <= 0.0 { return 0 }
+    if p[54] == 0.0 { return 1 }
+    let spots = std.f32.clamp(p[53], 0.0, 8.0).to_u64()
+    let length = std.num.max(width, height).to_f32()
+    let pitch = p[46] / length
+    let slide = p[9] > 0.5
+    let mono = p[10] > 0.5
+    let input = [0.0f32; 256]
+    for i in 0..256u64 {
+        let s = i.to_f32() / 255.0
+        let l = if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
+        input[i] = 0.184 * std.f32.pow(l / (p[12] - l) * ((p[12] - 0.184) / 0.184), 1.0 / p[11])
+    }
+    let e = Vec.filled(pixels, splat(0.0))
+    let tmp = Vec.filled(pixels, splat(0.0))
+    for i in 0..pixels {
+        let j = 4 * i
+        let v = [input[rgba[j].to_u64()], input[rgba[j + 1].to_u64()], input[rgba[j + 2].to_u64()]]
+        e[i] = std.simd.f32x4.from_array([product(p, 0, v), product(p, 3, v), product(p, 6, v), 0.0])
+    }
+    if p[51] > 0.0 { scatter(mut e, mut tmp, w, length * 0.004, 4.0, 0.55, splat(p[51])) }
+    blur(mut e, mut tmp, w, p[48] / pitch)
+    if p[38] > 0.0005 {
+        let back = std.simd.f32x4.from_array([p[38], p[39], p[40], 0.0])
+        scatter(mut e, mut tmp, w, p[41] / pitch, 2.2, 0.65, back)
+    }
+
+    let inhibitors = Vec.filled(pixels, splat(0.0))
+    for i in 0..pixels {
+        let logs = std.simd.f32x4.to_array(e[i])
+        let density = [0.0f32; 4]
+        for c in 0..3u64 {
+            logs[c] = std.f32.log10(std.f32.max(0.000001, logs[c]) / 0.184)
+            density[c] = curve(p, 64, c, logs[c])
+        }
+        e[i] = std.simd.f32x4.from_array(logs)
+        inhibitors[i] = std.simd.f32x4.from_array(density)
+    }
+    if !mono { blur(mut inhibitors, mut tmp, w, p[49] / pitch) }
+    let grain = Vec.filled(pixels, splat(0.0))
+    if p[42] > 0.0 {
+        let normal = [0.0f32; 4096]
+        for i in 0..2048u64 {
+            let radius = std.f32.sqrt(-2.0 * std.f32.ln((i.to_f32() + 0.5) / 2048.0))
+            let angle = scramble(i.to_u32()).to_f32() * (std.f32.TAU / 4294967296.0)
+            normal[i * 2] = radius * std.f32.cos(angle)
+            normal[i * 2 + 1] = radius * std.f32.sin(angle)
+        }
+        let clumps = Vec.filled(pixels, splat(0.0))
+        let sigma = 0.32 * p[45] / pitch
+        noise(mut grain, w, top, p[50].to_u32(), normal)
+        noise(mut clumps, w, top, p[50].to_u32() + 101, normal)
+        blur(mut grain, mut tmp, w, std.f32.hypot(sigma, 0.29))
+        blur(mut clumps, mut tmp, w, std.f32.hypot(2.3 * sigma, 0.29))
+        for i in 0..pixels { grain[i] = (grain[i] + clumps[i]) * splat(0.707107) }
+    }
+
+    let transmission = [0.0f32; 8193]
+    for i in 0..8193u64 { transmission[i] = std.f32.exp((1024.0 - i.to_f32()) * (2.302585 / 512.0)) }
+    let lamp = light(p, 1216, if slide { 1667 } else { 1380 })
+    let view = light(p, 1503, 1667)
+    for i in 0..pixels {
+        let x = (i % w).to_u32()
+        let y = top + (i / w).to_u32()
+        let logs = std.simd.f32x4.to_array(e[i])
+        let held = std.simd.f32x4.to_array(inhibitors[i])
+        let z = std.simd.f32x4.to_array(grain[i])
+        let d = [0.0f32; 3]
+        for c in 0..3u64 {
+            let offset = product(p, 13 + 3 * c, [held[0], held[1], held[2]])
+            let v = curve(p, 448, c, logs[c] - offset)
+            let rnd = if mono { z[3] } else { 0.94 * z[c] + 0.34 * z[3] }
+            let rms = p[42 + c] * granularity(std.f32.max(0.0, v), p[47]) * 42.54 / pitch
+            d[c] = std.f32.max(0.0, v + rnd * rms)
+        }
+        let local = 0.0f32
+        if p[52] != 0.0 {
+            let dx = (x.to_f32() + 0.5) / width.to_f32() - 0.5
+            let dy = (y.to_f32() + 0.5) / height.to_f32() - 0.5
+            local = std.f32.smoothstep(0.35, 1.0, std.f32.sqrt(2.0 * (dx * dx + dy * dy))) * p[52]
+        }
+        for spot in 0..spots {
+            let j = 1790 + spot * 4
+            let dx = x.to_f32() + 0.5 - p[j] * width.to_f32()
+            let dy = y.to_f32() + 0.5 - p[j + 1] * height.to_f32()
+            let distance = std.f32.sqrt(dx * dx + dy * dy) / (p[j + 2] * length)
+            local += (1.0 - std.f32.smoothstep(0.35, 1.0, distance)) * p[j + 3]
+        }
+        let shift = if slide { p[31] + local } else { p[31] - local }
+        let rgb = spectral(p, 1257, d, lamp, transmission)
+        if slide {
+            for c in 0..3u64 {
+                rgb[c] = 0.184 * std.f32.pow(std.f32.max(0.000001, rgb[c]) / 0.184, p[30]) * std.f32.exp(shift * 2.302585)
+            }
+        } else {
+            for c in 0..3u64 {
+                let log = p[26 + c] + p[30] * std.f32.log10(std.f32.max(0.000000001, rgb[c])) + shift
+                d[c] = curve(p, 832, c, log)
+            }
+            rgb = spectral(p, 1544, d, view, transmission)
+        }
+        if mono {
+            let silver = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+            let tone = p[29] * (1.0 - silver)
+            rgb = [silver * (1.0 + 0.3 * tone), silver, silver * (1.0 - 0.42 * tone)]
+        }
+        let dither = scramble(x.wrapping_add(scramble(y))).to_f32() / 4294967296.0 - 0.5
+        finish(mut rgba[4 * i..4 * i + 4], rgb, p[54], p[55], dither)
+    }
+    1
+}

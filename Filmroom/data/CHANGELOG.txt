@@ -1,0 +1,10 @@
+Filmroom imports films.json unchanged from Alasdair Monk's Bloom:
+https://github.com/almonk/bloom/blob/24007e130e431b5ac2bc28b865dccfc23188872a/resources/films.json
+
+Derived from spektrafilm by Andrea Volpato, copyright (c) 2026.
+https://github.com/andreavolpato/spektrafilm
+Licensed CC BY-SA 4.0. See FILM_DATA_LICENSE.txt.
+
+Bloom resampled the color profiles to 10 nm. Black-and-white curves and
+Multigrade grades were digitized by Bloom from Kodak and Ilford datasheets.
+Filmroom made no further changes to the profiles or the license file.
