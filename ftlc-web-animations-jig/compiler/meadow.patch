@@ -1,0 +1,32 @@
+--- a/src/front/parser_impl.h
++++ b/src/front/parser_impl.h
+@@ -3925,7 +3925,7 @@
+     mutable bool rt_memo_ = false;
+     usize materialize_lazy(usize at);
+     Vec<Pair<usize, usize>> runtime_ranges_;
+-    bool cxx() const { return prog_.cxx; }
++    bool cxx() const { if (prog_.cxx) Ftl::fatal("meadow requires c input"); return false; }
+ 
+     void rename_here(Token t, u32 sym) {
+         t.sym = sym;
+--- a/src/tools/embed.h
++++ b/src/tools/embed.h
+@@ -255,6 +255,18 @@
+         bool runtime = name == "runtime_source";
+         fs::path path = library_source(rt, runtime ? "runtime" : "prelude", runtime ? ".c" : ".hpp");
+         String source = strip_comments(expand_marked_macros(runtime ? runtime_text(path, arch, os) : library_text(path, os)));
++        if (!runtime) {
++            // Match the C sections selected by lex_prelude, before sizing and hashing.
++            String c;
++            for (auto pos = source.find("//@section"); pos != String::npos;) {
++                auto next = source.find("//@section", pos + 10);
++                if (StringView(source).substr(pos).starts_with("//@section-c"))
++                    c += StringView(source).substr(pos, next - pos);
++                pos = next;
++            }
++            if (c.empty()) throw std::runtime_error("missing C prelude sections");
++            source = std::move(c);
++        }
+         if (source.find(")FTLRT\"") != String::npos) throw std::runtime_error(path.string() + " contains the raw-string terminator");
+         if (!runtime) hash *= prime;
+         for (char c : source) hash = (hash ^ static_cast<u8>(c)) * prime;

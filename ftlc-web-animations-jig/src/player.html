@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000">
+<title>@@title@@</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#fff2d1;font:14px system-ui}
+main{position:fixed;inset:0;display:grid;place-items:center;container-type:size}
+canvas{display:block;width:min(100cqw,calc(100cqh * var(--ratio,1)));height:auto;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;outline:none}
+canvas.fill{width:100cqw;height:100cqh}
+#audio{position:fixed;right:12px;top:12px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:10px;border:1px solid #ffffff40;background:#000000a0;color:#fff;padding:0 16px;height:40px;border-radius:20px;font:500 14px system-ui;backdrop-filter:blur(6px)}
+#audio:hover{background:#000000d0}
+#audio.moved{min-width:0;padding:0 10px}
+#audio:focus-visible,#data :focus-visible{outline:2px solid #fff;outline-offset:2px}
+svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+#audio[aria-pressed=true] .off,#audio[aria-pressed=false] .on{display:none}
+#audio.moved span{display:none}
+#data{position:fixed;top:12px;left:12px;max-width:calc(100vw - 24px);border:1px solid #ffffff40;border-radius:20px;background:#000000c0;color:#fff;backdrop-filter:blur(6px)}
+summary{padding:9px 16px;cursor:pointer;font-weight:500}
+#data[open]{padding:4px;border-radius:14px}
+#data button{display:block;text-align:left;width:100%;height:36px;padding:0 12px;border:0;border-radius:8px;background:none;color:inherit;font:inherit;cursor:pointer}
+#data button:hover{background:#ffffff20}
+#data button:disabled{opacity:.5;cursor:default}
+#data output{display:block;padding:6px 12px;color:#ccc;font-size:12px;max-width:218px}
+pre{position:fixed;inset:auto 5% 8%;margin:0;background:#3a1020ee;color:#fff;padding:18px;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:60%;overflow:auto;font:13px/1.45 ui-monospace,monospace}
+#typing{position:fixed;top:40%;left:50%;width:1px;height:1px;opacity:0;pointer-events:none;font-size:16px}
+</style>
+<main><canvas tabindex="0" aria-label="Interactive canvas"></canvas></main>
+<button hidden id="audio" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 3L5 8H2V16H5L11 21Z"/><path class="on" d="M15 8Q19 12 15 16M18 5Q25 12 18 19"/><path class="off" d="M16 9L22 15M22 9L16 15"/></svg><span>Tap for sound</span></button>
+<textarea id="typing" tabindex="-1" aria-label="Type on the canvas" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+<details id="data" hidden><summary>Data</summary>
+<input id="file" type="file" hidden><button id="open">Open data…</button><button id="download" disabled>Download data</button>
+<button id="save" disabled>Save data here</button><button id="forget" hidden>Forget saved data</button>
+<output aria-live="polite"></output></details>
+<pre hidden role="alert"></pre>
+<script id="settings" type="application/json">@@settings@@</script>
+<script id="program" type="application/gzip">@@program@@</script>
+<script id="worker" type="text/plain">@@worker@@</script>
+<script>@@player@@</script>
+<template id="licenses">@@licenses@@</template>
+</html>

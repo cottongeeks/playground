@@ -1,0 +1,18 @@
+{
+  "version": "0.6.1",
+  "binaryen": "134.0.0",
+  "releases": {
+    "0.6.1": {
+      "source": "8dbe6a865f89b101736705abf69d240df5df6acdffe7960e4c81d8030c1a0f00",
+      "host": "f56505e5a38926543695e3bebd81381c1316384a6386f5229e3ba3570633ccee",
+      "upstream": "22b21f29abb52f06c1adba0524082ef73ccf95ebf904662d5819bfd8849716d0",
+      "compiler": "4d18232bd299229348954cda5bc2bb17d80560308ab671876102bf6bd9b4238f"
+    },
+    "0.5.9": {
+      "source": "89dede24cfcf4906c3deadc418c1183430e720a08777a3700fdd348c7fbbf186",
+      "host": "e80741b5bb7e77bcecc54f1d6fbe25e79a3f8346f81d8655707805db6c42d30d",
+      "upstream": "fd3c5be06ee7ad08a41015d64b56b261db4a22b86d483693f4592603b9d302d0",
+      "compiler": "0543db184b12d03b7523972c6a47ce34bce342ef567d7d58cc73993cc29d9fa7"
+    }
+  }
+}

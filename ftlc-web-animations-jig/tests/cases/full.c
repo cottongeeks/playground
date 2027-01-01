@@ -1,0 +1,5 @@
+
+#include <canvas.h>
+#include <stdlib.h>
+#include <stdio.h>
+int frame(int x,int y,int k,int ms) { char s[240]; static int first=1,ok,n;static unsigned char pixels[32*32*4];meadow_size(32,32);if(first){first=0;MeadowVertex vs[]={{-1,-1,0,1,1,0,0,1},{3,-1,0,1,1,0,0,1},{-1,3,0,1,1,0,0,1}};unsigned short ii[]={0,1,2};float a[]={0,1,0,1,0,1,0,1,0,1,0,1};float u[]={0.25};meadow_clear(0,0,1,1,1);meadow_blend(M_REPLACE);meadow_samples(4);meadow_cull(M_NONE);meadow_depth(M_LESS,1);meadow_uniforms(u,1);meadow_attribute(a,3);meadow_viewport(0,0,32,32);meadow_scissor(0,0,16,16);meadow_shader(M_COLOR,"attr");meadow_shader(M_POSITION,"p");meadow_shader(M_FRAGMENT,"vec4(u[0].x,color.y,0.0,1.0)");ok=meadow_draw(WEBGL2,M_TRIANGLES,vs,3,ii,3);if(ok)return 0;}if(ok&&!n)n=meadow_result(pixels,sizeof pixels);snprintf(s,240,"full %d %d %d %d %d %d",ok,n,pixels[0],pixels[1],pixels[2],pixels[4094]); ctx(label,s,30,40); return 0; }

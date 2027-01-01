@@ -1,0 +1,67 @@
+// These objects live only in QuickJS. The browser receives plain JSON values.
+const ids = new WeakMap();
+class ImageData {
+  constructor(data, w, h) {
+    if (typeof data === 'number') {
+      h = w;
+      w = data;
+      if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1 || w > 4096 || h > 4096 || w*h > 65536) throw new RangeError('Invalid image size');
+      data = new Uint8ClampedArray(w * h * 4);
+    }
+    this.data = data;
+    this.width = w;
+    this.height = h ?? data.length / (4 * w);
+    if (!(data instanceof Uint8ClampedArray) || !Number.isInteger(w) || !Number.isInteger(this.height) || w<1 || w>4096 || this.height<1 || this.height>4096 || data.length>262144 || data.length!==w*this.height*4) throw new RangeError('Invalid image data');
+  }
+  toJSON() {
+    return {
+      pixels: Array.from(this.data),
+      width: this.width,
+      height: this.height,
+    };
+  }
+}
+function call(id, op, ...args) {
+  const reply = draw(
+    JSON.stringify([id, op, args], (k, v) =>
+      ids.has(v) ? { ref: ids.get(v) } : v,
+    ),
+  );
+  if (!reply) return;
+  const value = JSON.parse(reply);
+  if (value?.pixels)
+    return new ImageData(
+      new Uint8ClampedArray(value.pixels),
+      value.width,
+      value.height,
+    );
+  return value?.ref !== undefined ? context(value.ref) : value;
+}
+function context(id) {
+  const obj = new Proxy(
+    {},
+    {
+      has: (_, key) => key === 'canvas' || call(id, 'has', key),
+      set: (_, key, value) => {
+        call(id, key, value);
+        return true;
+      },
+      get: (_, key) => {
+        if (key === 'toJSON') return undefined;
+        if (key === 'getContext') return (type) => (type === '2d' ? obj : null);
+        if (key === 'canvas') return obj;
+        if (methods.has(key)) return (...args) => call(id, key, ...args);
+        return call(id, key);
+      },
+    },
+  );
+  ids.set(obj, id);
+  return obj;
+}
+const ctx = context(0);
+function Path2D(...args) {
+  return call(0, 'Path2D', ...args);
+}
+function OffscreenCanvas(...args) {
+  return call(0, 'OffscreenCanvas', ...args);
+}

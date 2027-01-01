@@ -1,0 +1,25 @@
+{
+  "name": "ftlc-web-animations-jig",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node jig.mjs examples/*.c",
+    "compiler": "bash compiler/rebuild.sh",
+    "test": "node --test tests/*.test.mjs",
+    "test:upstream": "node tests/upstream.mjs",
+    "test:meadow": "node tests/meadow-live.mjs"
+  },
+  "dependencies": {
+    "@bjorn3/browser_wasi_shim": "0.4.2",
+    "@jitl/quickjs-singlefile-browser-release-sync": "0.32.0",
+    "esbuild": "0.28.2",
+    "quickjs-emscripten-core": "0.32.0"
+  },
+  "devDependencies": {
+    "binaryen": "134.0.0",
+    "playwright-core": "1.66.1"
+  }
+}
