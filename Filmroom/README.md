@@ -2,6 +2,8 @@
 
 A browser darkroom with 25 film stocks. Open a photo, drop one onto the page, or paste it. The filmstrip shows **your picture** developed on each stock. All processing happens on your device, including JPEG export. There is no upload, account or server-side image processor.
 
+![Filmroom shows a car on the coast, with the color original on the left and the black-and-white Ilford HP5 Plus print on the right.](docs/hp5-plus.jpg)
+
 ## Try it
 
 Serve this folder over HTTP. The compiled [WebAssembly module](filmroom.wasm), sample picture, font and film data are included, so you don't need a compiler or a package install to run it. From the repository root:
